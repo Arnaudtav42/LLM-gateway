@@ -1,0 +1,20 @@
+# Illustrative target design only: not parsed; no provider/model support or pricing asserted.
+models:
+  - id: model-a
+    provider_id: provider-a
+    external_model_id: "<provider-model-id>"
+    capabilities: []
+    context_window: null
+    pricing_metadata: unverified
+    pricing_verified_at: null
+    enabled: false
+  - id: model-b
+    provider_id: provider-b
+    external_model_id: "<provider-model-id>"
+    capabilities: []
+    context_window: null
+    pricing_metadata: unverified
+    pricing_verified_at: null
+    enabled: false
+# M01's implemented Groq model identifier is groq/openai/gpt-oss-20b.
+# This is not a claim that any account is eligible for free inference.

@@ -1,0 +1,122 @@
+"""Direct single-attempt adapters for the approved Gemini and OpenRouter endpoints."""
+
+from dataclasses import replace
+from types import MappingProxyType
+
+import httpx
+
+from zerocost_gateway.domain.contracts import CompletionRequest, CompletionResult, RoutingTarget
+from zerocost_gateway.domain.errors import (
+    ProviderAuthenticationError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
+)
+from zerocost_gateway.providers.litellm_adapter import normalize_response
+from zerocost_gateway.providers.rate_limits import openrouter_cooldown
+
+ENDPOINTS = MappingProxyType(
+    {
+        "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    }
+)
+
+
+class HTTPProvider:
+    def __init__(
+        self,
+        provider_id: str,
+        model: str,
+        timeout: float,
+        upstream: str | None = None,
+        transport=None,
+    ):
+        if provider_id not in ENDPOINTS or (provider_id == "openrouter" and not upstream):
+            raise ValueError("Invalid provider configuration")
+        self.provider_id, self.model, self.timeout, self.upstream, self.transport = (
+            provider_id,
+            model,
+            timeout,
+            upstream,
+            transport,
+        )
+
+    async def complete(
+        self, request: CompletionRequest, target: RoutingTarget, credential: str
+    ) -> CompletionResult:
+        if target.provider_id != self.provider_id:
+            raise ProviderUnavailableError()
+        if not isinstance(credential, str) or not credential.strip():
+            raise ProviderAuthenticationError()
+        body = {
+            "model": self.model,
+            "messages": [m.upstream() for m in request.messages],
+            "max_tokens": request.max_tokens,
+            "stream": False,
+        }
+        for name in ("temperature", "top_p", "stop"):
+            value = getattr(request, name)
+            if value is not None:
+                body[name] = value
+        if request.uses_tools():
+            if request.tools:
+                body["tools"] = [t.model_dump(exclude_none=True) for t in request.tools]
+            if request.tool_choice is not None:
+                body["tool_choice"] = (
+                    request.tool_choice.model_dump()
+                    if hasattr(request.tool_choice, "model_dump")
+                    else request.tool_choice
+                )
+        if request.response_format is not None:
+            body["response_format"] = request.response_format.upstream()
+        if self.provider_id == "openrouter":
+            body["provider"] = {
+                "only": [self.upstream],
+                "allow_fallbacks": False,
+                "require_parameters": True,
+                "max_price": {"prompt": 0, "completion": 0, "request": 0},
+            }
+        try:
+            async with httpx.AsyncClient(
+                transport=self.transport
+                or httpx.AsyncHTTPTransport(retries=0, trust_env=False, verify=True),
+                trust_env=False,
+                follow_redirects=False,
+                verify=True,
+                timeout=self.timeout,
+            ) as client:
+                response = await client.post(
+                    ENDPOINTS[self.provider_id],
+                    headers={"Authorization": f"Bearer {credential}"},
+                    json=body,
+                )
+        except httpx.TimeoutException:
+            raise ProviderTimeoutError() from None
+        except httpx.HTTPError:
+            raise ProviderUnavailableError() from None
+        cooldown = (
+            openrouter_cooldown(response.headers) if self.provider_id == "openrouter" else None
+        )
+        if response.status_code in (401, 403):
+            raise ProviderAuthenticationError()
+        if response.status_code == 429:
+            val = response.headers.get("retry-after", "")
+            raise ProviderRateLimitError(
+                int(val)
+                if len(val) <= 4 and val.isascii() and val.isdigit() and int(val) <= 3600
+                else None,
+                cooldown,
+            )
+        if response.status_code >= 500:
+            raise ProviderUnavailableError()
+        if response.status_code != 200:
+            raise ProviderResponseError()
+        try:
+            result = normalize_response(response.json())
+            if result.tool_calls and not request.tools:
+                raise ValueError("unexpected tool calls")
+            return replace(result, cooldown_seconds=cooldown)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+            raise ProviderResponseError() from None

@@ -1,0 +1,87 @@
+# Illustrative aliases and secret references only. All live targets are disabled.
+# Identifiers and metadata below do not claim any real model is available or free.
+providers:
+  - {id: groq, display_name: Groq, adapter_type: litellm, enabled: false}
+  - {id: gemini, display_name: Gemini, adapter_type: httpx, enabled: false}
+  - {id: openrouter, display_name: OpenRouter, adapter_type: httpx, enabled: false}
+accounts:
+  - {id: example-groq-account, provider_id: groq, enabled: false, billing_policy: unknown, authorization_status: unknown}
+  - {id: example-groq-account-2, provider_id: groq, enabled: false, billing_policy: unknown, authorization_status: unknown}
+  - {id: example-gemini-account, provider_id: gemini, enabled: false, billing_policy: unknown, authorization_status: unknown}
+  - {id: example-openrouter-account, provider_id: openrouter, enabled: false, billing_policy: unknown, authorization_status: unknown}
+projects:
+  - {id: example-project, account_id: example-groq-account, enabled: false}
+credentials:
+  - {id: example-key-1, account_id: example-groq-account, project_id: example-project, secret_reference: EXAMPLE_GROQ_KEY_1, enabled: false}
+  - {id: example-key-2, account_id: example-groq-account, secret_reference: EXAMPLE_GROQ_KEY_2, enabled: false}
+  - {id: example-gemini-key, account_id: example-gemini-account, secret_reference: EXAMPLE_GEMINI_KEY, enabled: false}
+  - {id: example-openrouter-key, account_id: example-openrouter-account, secret_reference: EXAMPLE_OPENROUTER_KEY, enabled: false}
+models:
+  # Live targets require a verified context_window and explicit supported_parameters.
+  # OpenRouter additionally requires verified zero request_price; unknown remains null.
+  # M06 agent dimensions (tool_calling, tool_history, multiple_tool_calls,
+  # named_tool_selection, required_tool_selection, streaming, tool_call_streaming,
+  # stream_usage, json_output, json_schema_output) must be independently verified
+  # and explicitly true in both upstream_capabilities and gateway_capabilities.
+  # Gemini native continuation also needs an explicit model-specific
+  # gemini_signature_policy: required or optional, verified by the operator.
+  # Gemini tool streaming remains disabled. These comments assert no capabilities.
+  - {id: example-groq-model, provider_id: groq, external_model_id: groq/example-model, display_name: Example, enabled: false}
+  - {id: example-groq-model-2, provider_id: groq, external_model_id: groq/example-model-2, display_name: Example, enabled: false}
+  - {id: example-gemini-model, provider_id: gemini, external_model_id: gemini-example-model, display_name: Example, enabled: false}
+  - {id: example-openrouter-model, provider_id: openrouter, external_model_id: example/model, display_name: Example, enabled: false}
+quota_scopes:
+  - {id: example-shared-account, provider_id: groq, scope_type: account, entity_ids: [example-groq-account]}
+  - {id: example-shared-models, provider_id: groq, scope_type: shared_model_group, entity_ids: [example-groq-model, example-groq-model-2]}
+  - {id: example-gemini-project, provider_id: gemini, scope_type: organization, entity_ids: [example-organization]}
+targets:
+  - {id: example-target-1, provider_id: groq, model_id: example-groq-model, account_id: example-groq-account, project_id: example-project, credential_id: example-key-1, quota_scope_ids: [example-shared-account, example-shared-models], public_model_alias: example-groq-1, enabled: false}
+  - {id: example-target-2, provider_id: groq, model_id: example-groq-model-2, account_id: example-groq-account, credential_id: example-key-2, quota_scope_ids: [example-shared-account, example-shared-models], public_model_alias: example-groq-2, enabled: false}
+  - {id: example-gemini-target, provider_id: gemini, model_id: example-gemini-model, account_id: example-gemini-account, credential_id: example-gemini-key, quota_scope_ids: [example-gemini-project], public_model_alias: example-gemini, enabled: false}
+  - {id: example-openrouter-target, provider_id: openrouter, model_id: example-openrouter-model, account_id: example-openrouter-account, credential_id: example-openrouter-key, public_model_alias: example-openrouter, enabled: false}
+# Supply target-specific evidence only after actual verification; no example is proof.
+verification_evidence: []
+policies: {free_only: true, live_enabled: false, paid_fallback_enabled: false}
+# Synthetic examples only; these do not describe any provider's actual quota.
+# Before enabling a target, configure every real applicable scope and enabled
+# limit, then explicitly set that target's quota_scopes_verified to true.
+quota_limits:
+  - id: example-requests
+    scope_id: example-shared-account
+    metric: REQUESTS
+    capacity: 30
+    window: {type: rolling, duration_seconds: 60}
+    accounting_basis: actual
+    source: local
+    enabled: false
+  - id: example-tokens
+    scope_id: example-shared-account
+    metric: TOKENS
+    capacity: 6000
+    window: {type: rolling, duration_seconds: 60}
+    accounting_basis: reserved_maximum
+    source: local
+    allow_estimates: false
+    enabled: false
+# M04 routing examples are illustrative, disabled and do not assert independence.
+routing_profiles:
+  - id: balanced-example
+    strategy: balanced
+    max_provider_attempts: 2
+    max_candidate_evaluations: 8
+    deadline_seconds: 30
+    allow_rate_limit_fallback: false
+    independent_target_pairs: []
+  - {id: latency-example, strategy: latency}
+  - {id: quality-example, strategy: quality}
+  - {id: quota-example, strategy: quota_preserving}
+virtual_models:
+  - id: auto-free
+    routing_profile_id: balanced-example
+    target_ids: [example-target-1, example-gemini-target, example-openrouter-target]
+    enabled: false
+  - {id: fast-free, routing_profile_id: latency-example, target_ids: [example-target-1], enabled: false}
+  - {id: quality-free, routing_profile_id: quality-example, target_ids: [example-target-1], enabled: false}
+  - {id: eco-free, routing_profile_id: quota-example, target_ids: [example-target-1], enabled: false}
+  # Illustrative only: no model above claims verified agent capabilities.
+  - {id: agent-free, routing_profile_id: balanced-example, target_ids: [example-target-1, example-openrouter-target], enabled: false}

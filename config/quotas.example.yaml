@@ -1,0 +1,21 @@
+# Legacy single-target quota policy example only. Values are synthetic.
+# Copy to quotas.local.yaml, verify all actual applicable limits independently,
+# and configure every scope, metric, accounting basis and reset before enabling.
+quota_limits:
+  - id: local-requests-example
+    scope_id: example-scope
+    metric: REQUESTS
+    capacity: 30
+    window: {type: rolling, duration_seconds: 60}
+    accounting_basis: actual
+    source: local
+    enabled: false
+  - id: local-tokens-example
+    scope_id: example-scope
+    metric: TOKENS
+    capacity: 6000
+    window: {type: rolling, duration_seconds: 60}
+    accounting_basis: reserved_maximum
+    source: local
+    allow_estimates: false
+    enabled: false

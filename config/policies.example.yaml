@@ -1,0 +1,23 @@
+# Illustrative target design only; no real quota values and not loaded in M00.
+execution:
+  mode: mock # target: mock, replay, record, live; none implemented
+  live_inference_enabled: false
+  record_payloads_opt_in: false
+security:
+  free_only: true
+  paid_fallback_enabled: false
+  unknown_or_expired_pricing: reject
+  require_explicit_provider_authorization: true
+quota_scopes:
+  - id: shared-account-a
+    kind: account
+    account_id: account-a
+    credential_ids: [credential-a1, credential-a2]
+    limits: [] # determine actual provider-defined limits before use
+  - id: independent-account-b
+    kind: account
+    account_id: account-b
+    credential_ids: [credential-b1]
+    limits: [] # independence must be verified and authorized by the provider
+# M01 runtime guard uses environment settings, not this illustrative YAML.
+# It does not implement quota counters or reservations.

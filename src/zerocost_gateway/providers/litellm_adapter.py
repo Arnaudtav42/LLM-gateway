@@ -1,0 +1,259 @@
+"""Groq adapter; LiteLLM is loaded lazily after policy checks."""
+
+import json
+import logging
+import os
+from dataclasses import replace
+from typing import Any
+
+import httpx
+
+from zerocost_gateway.domain.contracts import (
+    CompletionRequest,
+    CompletionResult,
+    RoutingTarget,
+    TokenUsage,
+    ToolCall,
+)
+from zerocost_gateway.domain.errors import (
+    ProviderAuthenticationError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
+)
+from zerocost_gateway.providers.rate_limits import groq_cooldown
+
+GROQ_ENDPOINT = "https://api.groq.com/openai/v1"
+
+
+class LiteLLMProvider:
+    def __init__(self, provider_model: str, timeout: float, transport=None):
+        self.provider_model = provider_model
+        self.timeout = timeout
+        self.transport = transport
+
+    async def complete(
+        self, request: CompletionRequest, target: RoutingTarget, credential: str
+    ) -> CompletionResult:
+        if target.provider_id != "groq":
+            raise ProviderUnavailableError()
+        if not isinstance(credential, str) or not credential.strip():
+            raise ProviderAuthenticationError()
+        # Avoid automatic .env discovery and remote pricing-map fetch on first import.
+        os.environ["LITELLM_MODE"] = "PRODUCTION"
+        os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+        os.environ["LITELLM_TELEMETRY"] = "False"
+        import litellm
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+        class SingleAttemptHandler(AsyncHTTPHandler):
+            def __init__(self, client):
+                self.http_client = client
+                self.calls = 0
+                self.raw_response = None
+                self.timed_out = False
+                self.malformed = False
+                self.retry_after = None
+                self.cooldown = None
+
+            async def post(self, url, data=None, headers=None, timeout=None, **kwargs):
+                self.calls += 1
+                if self.calls != 1 or url != GROQ_ENDPOINT + "/chat/completions":
+                    raise RuntimeError("Provider request denied")
+                try:
+                    payload = json.loads(data)
+                    safe_headers = {str(k).lower(): v for k, v in (headers or {}).items()}
+                    allowed = {"authorization", "content-type", "accept", "user-agent"}
+                    fields = {
+                        "model",
+                        "messages",
+                        "max_tokens",
+                        "stream",
+                        "temperature",
+                        "top_p",
+                        "stop",
+                        "tools",
+                        "tool_choice",
+                        "response_format",
+                    }
+                    if not (
+                        set(safe_headers) <= allowed
+                        and safe_headers.get("authorization") == f"Bearer {credential}"
+                        and isinstance(payload, dict)
+                        and set(payload) <= fields
+                        and payload.get("model") == self_model.removeprefix("groq/")
+                        and payload.get("messages") == [m.upstream() for m in request.messages]
+                        and payload.get("max_tokens") == request.max_tokens
+                        and payload.get("stream", False) is False
+                        and all(
+                            payload.get(key) == getattr(request, key)
+                            for key in ("temperature", "top_p", "stop")
+                        )
+                        and payload.get("tools")
+                        == (
+                            [t.model_dump(exclude_none=True) for t in request.tools]
+                            if request.tools
+                            else None
+                        )
+                        and payload.get("tool_choice")
+                        == (
+                            request.tool_choice.model_dump()
+                            if hasattr(request.tool_choice, "model_dump")
+                            else request.tool_choice
+                        )
+                        and payload.get("response_format")
+                        == (request.response_format.upstream() if request.response_format else None)
+                    ):
+                        raise ValueError
+                except (TypeError, ValueError, AttributeError):
+                    raise RuntimeError("Provider request denied") from None
+                try:
+                    response = await self.http_client.post(
+                        url, content=data, headers=headers, timeout=timeout
+                    )
+                except httpx.TimeoutException:
+                    self.timed_out = True
+                    raise
+                self.cooldown = groq_cooldown(response.headers)
+                retry_after = response.headers.get("retry-after", "")
+                if response.status_code == 429 and retry_after.isascii() and retry_after.isdigit():
+                    value = int(retry_after)
+                    if 0 <= value <= 3600:
+                        self.retry_after = value
+                response.raise_for_status()
+                try:
+                    self.raw_response = response.json()
+                    result = normalize_response(self.raw_response)
+                    if result.tool_calls and not request.tools:
+                        raise ValueError("unexpected tool calls")
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+                    self.malformed = True
+                    raise ValueError("Invalid upstream JSON") from None
+                # LiteLLM 1.111.1 expects this optional field even when Groq omits it.
+                # The original response is retained for usage and public normalization.
+                if "service_tier" not in self.raw_response:
+                    body = {**self.raw_response, "service_tier": None}
+                    response = httpx.Response(
+                        response.status_code, json=body, request=response.request
+                    )
+                return response
+
+        litellm.telemetry = False
+        litellm.turn_off_message_logging = True
+        litellm.set_verbose = False
+        litellm.suppress_debug_info = True
+        litellm.callbacks = []
+        litellm.input_callback = []
+        litellm.success_callback = []
+        litellm.failure_callback = []
+        litellm.service_callback = []
+        litellm.audit_log_callbacks = []
+        litellm._async_input_callback = []
+        litellm._async_success_callback = []
+        litellm._async_failure_callback = []
+        litellm.log_raw_request_response = False
+        for logger_name in ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router"):
+            logging.getLogger(logger_name).disabled = True
+        kwargs: dict[str, Any] = {
+            "model": self.provider_model,
+            "messages": [m.upstream() for m in request.messages],
+            "api_key": credential,
+            "api_base": GROQ_ENDPOINT,
+            "headers": {"Content-Type": "application/json"},
+            "timeout": self.timeout,
+            "num_retries": 0,
+            "max_retries": 0,
+            "stream": False,
+            "max_tokens": request.max_tokens,
+        }
+        for name in ("temperature", "top_p", "stop"):
+            value = getattr(request, name)
+            if value is not None:
+                kwargs[name] = value
+        if request.tools:
+            kwargs["tools"] = [t.model_dump(exclude_none=True) for t in request.tools]
+        if request.tool_choice is not None:
+            kwargs["tool_choice"] = (
+                request.tool_choice.model_dump()
+                if hasattr(request.tool_choice, "model_dump")
+                else request.tool_choice
+            )
+        if request.response_format is not None:
+            kwargs["response_format"] = request.response_format.upstream()
+        handler = None
+        self_model = self.provider_model
+        try:
+            async with httpx.AsyncClient(
+                transport=self.transport,
+                trust_env=False,
+                follow_redirects=False,
+                verify=True,
+                timeout=self.timeout,
+            ) as client:
+                handler = SingleAttemptHandler(client)
+                kwargs["client"] = handler
+                response = await litellm.acompletion(**kwargs)
+        except Exception as exc:
+            if handler is not None and handler.malformed:
+                raise ProviderResponseError() from None
+            if handler is not None and handler.timed_out:
+                raise ProviderTimeoutError() from None
+            if isinstance(exc, litellm.AuthenticationError):
+                raise ProviderAuthenticationError() from None
+            if isinstance(exc, litellm.RateLimitError):
+                raise ProviderRateLimitError(
+                    handler.retry_after if handler else None, handler.cooldown if handler else None
+                ) from None
+            if isinstance(exc, (litellm.Timeout, TimeoutError)):
+                raise ProviderTimeoutError() from None
+            raise ProviderUnavailableError() from None
+        try:
+            data = (
+                handler.raw_response if handler and handler.raw_response is not None else response
+            )
+            data = data.model_dump() if hasattr(data, "model_dump") else data
+            return replace(
+                normalize_response(data), cooldown_seconds=handler.cooldown if handler else None
+            )
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            raise ProviderResponseError() from None
+
+
+def normalize_response(data: dict) -> CompletionResult:
+    choice = data["choices"][0]
+    message = choice["message"]
+    content, finish = message.get("content"), choice["finish_reason"]
+    calls = message.get("tool_calls") or []
+    if calls and any(
+        value is not None
+        for key, value in message.items()
+        if key not in {"role", "content", "tool_calls"}
+    ):
+        # Opaque provider metadata cannot be silently discarded across turns.
+        raise ValueError
+    if (
+        (content is not None and (not isinstance(content, str) or len(content) > 65536))
+        or message.get("role") != "assistant"
+        or message.get("function_call")
+        or finish not in {"stop", "length", "content_filter", "tool_calls"}
+        or (not content and not calls)
+        or (bool(calls) != (finish == "tool_calls"))
+        or not isinstance(calls, list)
+        or len(calls) > 16
+    ):
+        raise ValueError
+    identifier, created = data["id"], data["created"]
+    if not isinstance(identifier, str) or not identifier or type(created) is not int or created < 0:
+        raise ValueError
+    raw_usage = data.get("usage")
+    usage = None
+    if raw_usage is not None:
+        values = [raw_usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")]
+        if any(type(n) is not int or n < 0 for n in values):
+            raise ValueError
+        usage = TokenUsage(*values)
+    parsed = tuple(ToolCall.model_validate(call) for call in calls)
+    if len({call.id for call in parsed}) != len(parsed):
+        raise ValueError
+    return CompletionResult(identifier, created, content, finish, usage, tool_calls=parsed)

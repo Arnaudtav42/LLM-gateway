@@ -1,0 +1,302 @@
+"""In-container checks for scripts/validate_docker.sh; never run against real configuration.
+
+The driver pipes this file into ``python -`` inside a container started with
+``--network none``. It uses only a synthetic in-memory registry, a synthetic
+credential string and the injected FakeProvider, so no provider can be reached.
+"""
+
+import asyncio
+import importlib.util
+import json
+import os
+import socket
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+DATABASE = "/app/data/quotas.sqlite3"
+BASE = "http://127.0.0.1:8000"
+ALIAS = "docker-validation"
+
+
+def fail(message):
+    print(f"FAIL: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def http(path, token=None):
+    request = urllib.request.Request(BASE + path)
+    if token is not None:
+        request.add_header("Authorization", f"Bearer {token}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=3) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+
+def runtime(gateway_key):
+    if os.getuid() != 10001 or os.getuid() == 0:
+        fail("container is not running as UID 10001")
+    status, body = http("/health")
+    if status != 200 or body != {"status": "ok", "service": "zerocost-gateway"}:
+        fail("health endpoint")
+    from importlib.metadata import version
+
+    status, body = http("/version")
+    if status != 200 or body != {"version": version("zerocost-gateway")}:
+        fail("version endpoint")
+    for token in (None, "wrong-synthetic-key"):
+        if http("/v1/models", token)[0] != 401:
+            fail("protected endpoint did not deny an unauthenticated client")
+    if http("/v1/models", gateway_key)[0] != 200:
+        fail("protected endpoint rejected the configured synthetic gateway key")
+    for probe in (
+        lambda: socket.create_connection(("1.1.1.1", 443), timeout=2),
+        lambda: socket.getaddrinfo("generativelanguage.googleapis.com", 443),
+    ):
+        try:
+            result = probe()
+        except OSError:
+            continue
+        if hasattr(result, "close"):
+            result.close()
+        fail("external network is reachable; refusing to continue")
+    if importlib.util.find_spec("langchain_openai") is not None:
+        fail("optional LangChain example dependency is present in the production image")
+    from importlib.metadata import distribution
+
+    shipped = {path.name for path in distribution("zerocost-gateway").files or ()}
+    if not {"LICENSE", "NOTICE"} <= shipped:
+        fail("installed package does not include LICENSE and NOTICE")
+    print("runtime: uid=10001 health=200 version=200 auth-deny=401 egress=blocked license=shipped")
+
+
+def synthetic_registry():
+    from zerocost_gateway.config.registry import GatewayConfig, Registry
+
+    now = datetime.now(timezone.utc)
+    limit = {
+        "scope_id": "validation-scope",
+        "window": {"type": "rolling", "duration_seconds": 3600},
+        "accounting_basis": "actual",
+        "source": "local",
+        "enabled": True,
+    }
+    data = {
+        "providers": [
+            {"id": "gemini", "display_name": "synthetic", "adapter_type": "httpx", "enabled": True}
+        ],
+        "accounts": [
+            {
+                "id": "validation-account",
+                "provider_id": "gemini",
+                "enabled": True,
+                "billing_policy": "free_only",
+                "authorization_status": "authorized",
+            }
+        ],
+        "credentials": [
+            {
+                "id": "validation-credential",
+                "account_id": "validation-account",
+                "secret_reference": "SYNTHETIC_VALIDATION_KEY",
+                "enabled": True,
+            }
+        ],
+        "models": [
+            {
+                "id": "validation-model",
+                "provider_id": "gemini",
+                "external_model_id": "gemini-synthetic-validation",
+                "display_name": "synthetic",
+                "enabled": True,
+                "context_window": 4096,
+                "maximum_output_tokens": 16,
+                "upstream_capabilities": {"text_generation": True},
+                "prompt_price": 0,
+                "completion_price": 0,
+                "request_price": 0,
+                "pricing_verified_at": (now - timedelta(minutes=5)).isoformat(),
+            }
+        ],
+        "quota_scopes": [
+            {
+                "id": "validation-scope",
+                "provider_id": "gemini",
+                "scope_type": "account",
+                "entity_ids": ["validation-account"],
+            }
+        ],
+        "quota_limits": [
+            {**limit, "id": "validation-requests", "metric": "REQUESTS", "capacity": 2},
+            {
+                **limit,
+                "id": "validation-tokens",
+                "metric": "TOKENS",
+                "capacity": 100000,
+                "allow_estimates": True,
+            },
+        ],
+        "verification_evidence": [
+            {
+                "id": "validation-evidence",
+                "provider_id": "gemini",
+                "account_id": "validation-account",
+                "credential_id": "validation-credential",
+                "model_id": "validation-model",
+                "source": "provider_verified",
+                "free_tier_verified": True,
+                "billing_protection_verified": True,
+                "no_charge_confirmed": True,
+                "account_plan": "free",
+                "evidence_reference": "synthetic-docker-validation-only",
+                "documentation_reference": "https://ai.google.dev/gemini-api/docs/pricing",
+                "verified_at": (now - timedelta(minutes=5)).isoformat(),
+                "expires_at": (now + timedelta(hours=1)).isoformat(),
+            }
+        ],
+        "targets": [
+            {
+                "id": "validation-target",
+                "provider_id": "gemini",
+                "model_id": "validation-model",
+                "account_id": "validation-account",
+                "credential_id": "validation-credential",
+                "quota_scope_ids": ["validation-scope"],
+                "quota_scopes_verified": True,
+                "public_model_alias": ALIAS,
+                "enabled": True,
+                "verification_evidence_id": "validation-evidence",
+            }
+        ],
+        "policies": {"free_only": True, "live_enabled": True, "paid_fallback_enabled": False},
+    }
+    return Registry(GatewayConfig.model_validate(data))
+
+
+def service():
+    from pydantic import SecretStr
+
+    from zerocost_gateway.core.service import CompletionService
+    from zerocost_gateway.providers.fake import FakeProvider
+    from zerocost_gateway.settings import Settings
+
+    settings = Settings(
+        _env_file=None,
+        execution_mode="live",
+        live_inference_enabled=True,
+        gateway_api_key=SecretStr("synthetic-in-process-key"),
+        quota_database=DATABASE,
+    )
+    fake = FakeProvider()
+    instance = CompletionService(
+        settings,
+        None,
+        lambda _: "synthetic-provider-credential",
+        synthetic_registry(),
+        lambda target, model: fake,
+    )
+    return instance, fake
+
+
+def complete(instance):
+    from zerocost_gateway.domain.contracts import CompletionRequest
+
+    request = CompletionRequest(
+        model=ALIAS, messages=[{"role": "user", "content": "synthetic"}], max_tokens=4
+    )
+    return asyncio.run(instance.complete(request))
+
+
+def reservations():
+    with sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True) as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        rows = db.execute(
+            "SELECT id,request_id,logical_request_id,target_id,target_fingerprint,state "
+            "FROM reservations ORDER BY created"
+        ).fetchall()
+    return version, rows
+
+
+def expected_fingerprint():
+    from zerocost_gateway.quotas.scope_resolver import resolve_scopes
+    from zerocost_gateway.security.dispatch import binding_for
+    from zerocost_gateway.settings import Settings
+
+    registry = synthetic_registry()
+    target = registry.get_target("validation-target")
+    binding = binding_for(
+        Settings(_env_file=None), registry, target, resolve_scopes(registry, target), "x", "y"
+    )
+    return binding.target_fingerprint
+
+
+def check_bound(row, fingerprint):
+    _, request_id, logical, target_id, stored, state = row
+    if state != "COMMITTED":
+        fail(f"reservation state is {state}, expected COMMITTED")
+    if not request_id or not logical or request_id == logical:
+        fail("reservation is not bound to a distinct logical request and attempt")
+    if target_id != "validation-target" or stored != fingerprint:
+        fail("reservation is not bound to the synthetic target fingerprint")
+
+
+def reserve():
+    version, rows = reservations() if os.path.exists(DATABASE) else (0, [])
+    if rows:
+        fail("validation volume is not empty")
+    instance, fake = service()
+    response = complete(instance)
+    if fake.calls != 1 or response["model"] != ALIAS:
+        fail("synthetic completion did not execute exactly once")
+    version, rows = reservations()
+    if version != 3 or len(rows) != 1:
+        fail("expected one reservation in schema version 3")
+    check_bound(rows[0], expected_fingerprint())
+    print(f"reserve: one bound COMMITTED reservation {rows[0][0]}")
+    print(f"RESERVATION_ID={rows[0][0]}")
+
+
+def verify(reservation_id):
+    version, rows = reservations()
+    if version != 3 or [row[0] for row in rows] != [reservation_id]:
+        fail("persisted reservation missing after container replacement")
+    fingerprint = expected_fingerprint()
+    check_bound(rows[0], fingerprint)
+    instance, fake = service()
+    complete(instance)
+    from zerocost_gateway.domain.errors import LocalQuotaExhausted
+
+    try:
+        complete(instance)
+    except LocalQuotaExhausted:
+        pass
+    else:
+        fail("persisted usage did not count toward the synthetic request limit")
+    if fake.calls != 1:
+        fail("a denied request reached the provider")
+    version, rows = reservations()
+    if len(rows) != 2 or len({row[0] for row in rows}) != 2:
+        fail("expected exactly two distinct reservations")
+    for row in rows:
+        check_bound(row, fingerprint)
+    print(
+        "verify: reservation persisted across replacement; persisted usage enforced the "
+        "synthetic limit with zero provider calls on denial"
+    )
+
+
+if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command == "runtime" and len(sys.argv) == 3:
+        runtime(sys.argv[2])
+    elif command == "reserve":
+        reserve()
+    elif command == "verify" and len(sys.argv) == 3:
+        verify(sys.argv[2])
+    else:
+        fail("usage: runtime <gateway-key> | reserve | verify <reservation-id>")

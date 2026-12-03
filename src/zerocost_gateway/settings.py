@@ -1,0 +1,63 @@
+"""Typed configuration; all live settings are disabled or empty by default."""
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="ZEROCOST_", extra="forbid", env_ignore_empty=True)
+
+    execution_mode: Literal["mock", "replay", "record", "live"] = "mock"
+    live_inference_enabled: bool = False
+    paid_fallback_enabled: bool = False
+    gateway_api_key: SecretStr | None = None
+    public_model: str = Field(default="", pattern=r"^$|^[A-Za-z0-9._-]{1,128}$")
+    provider_id: str = ""
+    provider_model: str = ""
+    account_id: str = ""
+    project_id: str | None = None
+    credential_id: str = ""
+    credential_env: str = ""
+    quota_scope_ids: tuple[str, ...] = ()
+    target_authorized: bool = False
+    model_approved: bool = False
+    legacy_pricing_verified: bool = False
+    account_eligibility: Literal["unknown", "verified"] = "unknown"
+    billing_policy: Literal["unknown", "free_only"] = "unknown"
+    billing_protection: Literal["unknown", "verified"] = "unknown"
+    verification_source: Literal["legacy", "owner_attested", "provider_verified"] = "legacy"
+    owner_account_plan: Literal["unknown", "free", "paid"] = "unknown"
+    owner_payment_method: Literal["unknown", "none", "registered"] = "unknown"
+    owner_no_charge_confirmed: bool = False
+    owner_local_development_authorized: bool = False
+    owner_attested_account_id: str = ""
+    owner_attested_project_id: str | None = None
+    owner_attested_credential_id: str = ""
+    owner_attested_provider_model: str = ""
+    legacy_verified_account_id: str = ""
+    legacy_verified_project_id: str | None = None
+    legacy_verified_credential_id: str = ""
+    legacy_verified_provider_model: str = ""
+    owner_evidence_reference: str = ""
+    verification_reference: str = ""
+    verified_at: datetime | None = None
+    verification_expires_at: datetime | None = None
+    max_output_tokens: int = Field(default=256, ge=1, le=4096)
+    legacy_context_window: int | None = Field(default=None, ge=1, le=100_000_000)
+    max_request_bytes: int = Field(default=65536, ge=1024, le=1048576)
+    max_tools: int = Field(default=16, ge=1, le=16)
+    max_tool_definition_bytes: int = Field(default=16384, ge=1, le=16384)
+    max_schema_bytes: int = Field(default=16384, ge=1, le=16384)
+    max_schema_depth: int = Field(default=16, ge=1, le=16)
+    max_tool_calls: int = Field(default=16, ge=1, le=16)
+    max_tool_arguments_bytes: int = Field(default=16384, ge=1, le=16384)
+    max_tool_result_bytes: int = Field(default=65536, ge=1, le=65536)
+    provider_timeout_seconds: float = Field(default=30.0, gt=0, le=120, allow_inf_nan=False)
+    registry_file: str | None = None
+    quota_policy_file: str | None = None
+    quota_database: str = "data/quotas.sqlite3"
+    quota_scopes_verified: bool = False
+    quota_estimation_margin_percent: int = Field(default=25, ge=0, le=500)

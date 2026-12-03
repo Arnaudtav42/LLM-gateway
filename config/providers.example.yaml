@@ -1,0 +1,42 @@
+# Illustrative target design only: not parsed or implemented. No real accounts or quotas.
+providers:
+  - id: provider-a
+    name: Example provider A
+    adapter_type: future-adapter
+    enabled: false
+    free_access_policy: unverified
+    accounts:
+      - id: account-a
+        organization_reference: "<authorized-organization-reference>"
+        enabled: false
+        billing_policy: unverified
+        usage_policy: unverified
+        projects:
+          - id: project-a
+            external_reference: "<authorized-project-reference>"
+            enabled: false
+        credentials:
+          - id: credential-a1
+            project_id: project-a
+            secret_reference: "<secret-reference-a1>"
+            enabled: false
+          - id: credential-a2
+            secret_reference: "<secret-reference-a2>"
+            enabled: false
+      - id: account-b
+        organization_reference: "<authorized-organization-reference>"
+        enabled: false
+        billing_policy: unverified
+        usage_policy: unverified
+        credentials:
+          - id: credential-b1
+            secret_reference: "<secret-reference-b1>"
+            enabled: false
+  - id: provider-b
+    name: Example provider B
+    adapter_type: future-adapter
+    enabled: false
+    free_access_policy: unverified
+    accounts: []
+# M01 runtime configuration uses ZEROCOST_* environment settings, not this YAML.
+# Only a single explicitly authorized Groq target is supported in M01.

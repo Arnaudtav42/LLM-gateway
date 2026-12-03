@@ -1,0 +1,777 @@
+"""Single explicit-target completion orchestration."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import secrets
+import threading
+import time
+import uuid
+from collections.abc import Callable
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError as JSONSchemaValidationError
+from pydantic import ValidationError
+
+from zerocost_gateway.config.registry import Registry, load_config
+from zerocost_gateway.credentials.manager import CredentialManager
+from zerocost_gateway.domain.contracts import (
+    CompletionRequest,
+    ModelDescriptor,
+    NamedToolChoice,
+    RoutingTarget,
+)
+from zerocost_gateway.domain.errors import (
+    GatewayError,
+    InvalidRequestError,
+    InvalidReservationError,
+    LocalQuotaExhausted,
+    ModelNotFoundError,
+    NoAuthorizedTargetError,
+    ProviderAuthenticationError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderUnavailableError,
+    QuotaConfigurationError,
+    RoutingBudgetError,
+    RoutingUnavailableError,
+    UnsupportedCapabilityError,
+    ZeroCostPolicyError,
+)
+from zerocost_gateway.providers.base import LLMProvider
+from zerocost_gateway.quotas.manager import manager_for, target_scopes
+from zerocost_gateway.routing.models import ExecutionAttempt
+from zerocost_gateway.routing.planner import RoutingPlanner
+from zerocost_gateway.routing.scoring import RoutingStats
+from zerocost_gateway.security.credentials import resolve_secret
+from zerocost_gateway.security.dispatch import (
+    binding_for,
+    enforce_adapter,
+    enforce_capabilities,
+    request_fingerprint,
+)
+from zerocost_gateway.security.guard import enforce, enforce_registry
+from zerocost_gateway.settings import Settings
+
+logger = logging.getLogger("zerocost_gateway.requests")
+
+
+class CompletionService:
+    def __init__(
+        self,
+        settings: Settings,
+        provider: LLMProvider | None,
+        resolver: Callable[[str], str] = resolve_secret,
+        registry: Registry | None = None,
+        provider_factory: Callable | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        stream_transport=None,
+    ):
+        self.settings, self.provider, self.resolver = settings, provider, resolver
+        self.registry = registry
+        self.provider_factory = provider_factory
+        self._clock = monotonic
+        self.stream_transport = stream_transport
+        from zerocost_gateway.providers.gemini_continuation import ContinuationStore
+
+        self.continuations = ContinuationStore()
+        self._client_identity_key = secrets.token_bytes(32)
+        self._quota_init_lock = threading.Lock()
+        self._quota_manager = None
+        self.routing_stats = RoutingStats()
+        self.model = ModelDescriptor(
+            settings.public_model, settings.provider_id, settings.provider_model
+        )
+        self.target = RoutingTarget(
+            settings.provider_id,
+            settings.public_model,
+            settings.account_id,
+            settings.project_id,
+            settings.credential_id,
+            settings.quota_scope_ids,
+            settings.credential_env,
+        )
+
+    def available_models(self, *, owner_attested_local: bool = False) -> list[str]:
+        if self.registry is not None:
+            available = []
+            for alias in self.registry.list_public_models():
+                try:
+                    request = CompletionRequest(
+                        model=alias, messages=[{"role": "user", "content": "x"}], max_tokens=1
+                    )
+                    target = self.registry.resolve_public_model(alias)
+                    enforce_registry(
+                        self.settings,
+                        self.registry,
+                        target,
+                        request,
+                        owner_attested_local=owner_attested_local,
+                    )
+                    manager = self._get_quota_manager()
+                    enforce_capabilities(
+                        self.settings, self.registry, target, request, manager.estimator
+                    )
+                    scopes, verified = target_scopes(self.registry, target, self.settings)
+                    manager.policies(scopes, verified)
+                    CredentialManager(self.registry, self.resolver).resolve(target)
+                    available.append(alias)
+                except GatewayError:
+                    continue
+            for virtual in self.registry.config.virtual_models:
+                if not virtual.enabled:
+                    continue
+                profile = self.registry.get_routing_profile(virtual.routing_profile_id)
+                for target_id in virtual.target_ids[: profile.max_candidate_evaluations]:
+                    target = self.registry.get_target(target_id)
+                    try:
+                        request = CompletionRequest(
+                            model=virtual.id,
+                            messages=[{"role": "user", "content": "x"}],
+                            max_tokens=1,
+                        )
+                        enforce_registry(
+                            self.settings,
+                            self.registry,
+                            target,
+                            request,
+                            owner_attested_local=owner_attested_local,
+                        )
+                        model = self.registry.get_model(target.model_id)
+                        manager = self._get_quota_manager()
+                        scopes, verified = target_scopes(self.registry, target, self.settings)
+                        manager.policies(scopes, verified)
+                        if model.context_window is not None:
+                            available.append(virtual.id)
+                            break
+                    except GatewayError:
+                        continue
+            return available
+        if not self.model.public_model_id:
+            return []
+        try:
+            request = CompletionRequest(
+                model=self.model.public_model_id,
+                messages=[{"role": "user", "content": "x"}],
+                max_tokens=1,
+            )
+            enforce(
+                self.settings,
+                self.model,
+                self.target,
+                request,
+                owner_attested_local=owner_attested_local,
+            )
+            manager = self._get_quota_manager()
+            enforce_capabilities(self.settings, None, self.target, request, manager.estimator)
+            scopes, verified = target_scopes(None, self.target, self.settings)
+            manager.policies(scopes, verified)
+            self.resolver(self.target.secret_reference)
+        except GatewayError:
+            return []
+        return [self.model.public_model_id]
+
+    def client_identity(self, bearer: str) -> bytes:
+        return hmac.digest(self._client_identity_key, bearer.encode(), hashlib.sha256)
+
+    async def complete(
+        self,
+        request: CompletionRequest,
+        *,
+        owner_attested_local: bool = False,
+        stream_sink=None,
+        client_identity=None,
+    ) -> dict:
+        request_id, started = uuid.uuid4().hex, time.monotonic()
+        outcome = "success"
+        try:
+            try:
+                request = CompletionRequest.model_validate(request.model_dump(exclude_unset=True))
+            except (ValidationError, AttributeError, TypeError, ValueError):
+                raise InvalidRequestError() from None
+            if self.registry is not None:
+                if any(v.id == request.model for v in self.registry.config.virtual_models):
+                    result, selected = await self._virtual_complete(
+                        request, owner_attested_local, request_id, stream_sink, client_identity
+                    )
+                    return self._response(selected, result)
+                result = await self._registry_complete(
+                    request,
+                    owner_attested_local,
+                    request_id,
+                    stream_sink=stream_sink,
+                    client_identity=client_identity,
+                )
+                return self._response(request.model, result)
+            if not self.model.public_model_id or request.model != self.model.public_model_id:
+                raise ModelNotFoundError()
+            if request.stream:
+                raise InvalidRequestError()
+            enforce(
+                self.settings,
+                self.model,
+                self.target,
+                request,
+                owner_attested_local=owner_attested_local,
+            )
+
+            def authorize():
+                enforce(
+                    self.settings,
+                    self.model,
+                    self.target,
+                    request,
+                    owner_attested_local=owner_attested_local,
+                )
+
+            result = await self._execute(
+                request,
+                request_id,
+                self.target,
+                self.provider,
+                lambda: self.resolver(self.target.secret_reference),
+                authorize,
+            )
+            return self._response(self.model.public_model_id, result)
+        except GatewayError as exc:
+            outcome = exc.code
+            raise
+        except Exception:
+            outcome = "provider_unavailable"
+            raise ProviderUnavailableError() from None
+        finally:
+            logger.info(
+                json.dumps(
+                    {
+                        "request_id": request_id,
+                        "model": getattr(request, "model", None)
+                        if getattr(request, "model", None) == self.model.public_model_id
+                        else None,
+                        "provider": "groq" if self.target.provider_id == "groq" else None,
+                        "duration_ms": round((time.monotonic() - started) * 1000),
+                        "outcome": outcome,
+                    }
+                )
+            )
+
+    async def _registry_complete(
+        self,
+        request,
+        owner_attested_local,
+        request_id,
+        attempt=None,
+        deadline_at=None,
+        logical_request_id=None,
+        stream_sink=None,
+        client_identity=None,
+    ):
+        from zerocost_gateway.providers.factory import create_provider
+
+        registry = self.registry
+        target = registry.resolve_public_model(request.model)
+        if attempt is None:
+            attempt = ExecutionAttempt(uuid.uuid4().hex, request_id, target.id)
+        elif not (
+            logical_request_id
+            and attempt.parent_request_id == logical_request_id
+            and attempt.attempt_id == request_id
+            and attempt.target_id == target.id
+        ):
+            raise InvalidReservationError()
+        enforce_registry(
+            self.settings, registry, target, request, owner_attested_local=owner_attested_local
+        )
+        model = registry.get_model(target.model_id)
+        route = RoutingTarget(
+            target.provider_id,
+            target.public_model_alias,
+            target.account_id,
+            target.project_id,
+            target.credential_id,
+            target.quota_scope_ids,
+            registry.get_credential(target.credential_id).secret_reference,
+        )
+        provider = self.provider
+        if request.stream:
+            if stream_sink is None:
+                raise UnsupportedCapabilityError()
+            from zerocost_gateway.providers.streaming import StreamingProvider
+
+            if target.provider_id not in {"groq", "gemini", "openrouter"}:
+                raise UnsupportedCapabilityError()
+            provider = StreamingProvider(
+                target.provider_id,
+                model.external_model_id,
+                self.settings.provider_timeout_seconds,
+                target.openrouter_provider,
+                stream_sink,
+                self.stream_transport,
+                self.settings.max_tool_calls,
+                self.settings.max_tool_arguments_bytes,
+                all(
+                    c.multiple_tool_calls is True
+                    for c in (model.upstream_capabilities, model.gateway_capabilities)
+                ),
+            )
+        elif self.provider_factory is not None:
+            provider = self.provider_factory(target, model)
+        if provider is None:
+            provider = create_provider(target, model, self.settings.provider_timeout_seconds)
+
+        native_provider = None
+        if (
+            target.provider_id == "gemini"
+            and not request.stream
+            and model.gemini_signature_policy is not None
+        ):
+            from zerocost_gateway.providers.gemini_native import GeminiNativeProvider
+            from zerocost_gateway.providers.http_adapter import HTTPProvider
+
+            if type(provider) is not HTTPProvider or provider.provider_id != "gemini":
+                raise UnsupportedCapabilityError()
+            manager = await asyncio.to_thread(self._get_quota_manager)
+            enforce_capabilities(self.settings, registry, target, request, manager.estimator)
+            scopes, _ = target_scopes(registry, target, self.settings)
+            target_binding = binding_for(self.settings, registry, target, scopes, "", "")
+            provider = GeminiNativeProvider(
+                model.external_model_id,
+                self.settings.provider_timeout_seconds,
+                provider.transport,
+                self.continuations,
+                client_identity,
+                (target.id, target_binding.target_fingerprint),
+                model.gemini_signature_policy,
+                model.upstream_capabilities.multiple_tool_calls is True
+                and model.gateway_capabilities.multiple_tool_calls is True,
+                self.settings.max_request_bytes,
+            )
+            provider.prepare(request)
+            native_provider = provider
+
+        def authorize():
+            enforce_registry(
+                self.settings,
+                registry,
+                target,
+                request,
+                owner_attested_local=owner_attested_local,
+            )
+
+        try:
+            return await self._execute(
+                request,
+                request_id,
+                target,
+                provider,
+                lambda: (
+                    CredentialManager(registry, self.resolver).resolve(target).get_secret_value()
+                ),
+                authorize,
+                route=route,
+                attempt=attempt,
+                deadline_at=deadline_at,
+            )
+        finally:
+            if native_provider is not None:
+                native_provider.release_slot()
+
+    async def _virtual_complete(
+        self, request, owner_attested_local, request_id, stream_sink=None, client_identity=None
+    ):
+        # Tool histories can contain provider-specific opaque state; pin to a physical alias.
+        if any(m.role == "tool" or m.tool_calls for m in request.messages):
+            raise UnsupportedCapabilityError()
+        virtual = self.registry.get_virtual_model(request.model)
+        if not virtual.enabled:
+            raise ModelNotFoundError()
+        profile = self.registry.get_routing_profile(virtual.routing_profile_id)
+        deadline_at = self._clock() + profile.deadline_seconds
+        try:
+            async with asyncio.timeout(profile.deadline_seconds):
+                manager = await asyncio.to_thread(self._get_quota_manager)
+                planner = RoutingPlanner(self.settings, self.registry, manager, self.routing_stats)
+                decision = await asyncio.to_thread(
+                    planner.evaluate,
+                    virtual,
+                    request,
+                    request_id,
+                    owner_attested_local=owner_attested_local,
+                )
+                if not decision.ordered_candidates:
+                    self._raise_no_candidates(decision)
+                attempts = 0
+                last_error = None
+                blocked = []
+                for evaluation in decision.ordered_candidates:
+                    if self._clock() >= deadline_at:
+                        raise RoutingBudgetError()
+                    candidate = evaluation.candidate
+                    if blocked and not all(
+                        self._independent(profile, failed, candidate) for failed in blocked
+                    ):
+                        continue
+                    if attempts >= profile.max_provider_attempts:
+                        raise RoutingBudgetError()
+                    attempt = ExecutionAttempt(uuid.uuid4().hex, request_id, candidate.target_id)
+                    physical = request.model_copy(update={"model": candidate.public_alias})
+                    try:
+                        result = await self._registry_complete(
+                            physical,
+                            owner_attested_local,
+                            attempt.attempt_id,
+                            attempt,
+                            deadline_at,
+                            logical_request_id=request_id,
+                            stream_sink=stream_sink,
+                            client_identity=client_identity,
+                        )
+                        return result, candidate.public_alias
+                    except (
+                        LocalQuotaExhausted,
+                        ZeroCostPolicyError,
+                        QuotaConfigurationError,
+                    ) as exc:
+                        if attempt.dispatched:
+                            raise
+                        last_error = exc
+                        continue
+                    except ProviderRateLimitError as exc:
+                        if not attempt.dispatched:
+                            raise
+                        attempts += 1
+                        last_error = exc
+                        if not profile.allow_rate_limit_fallback:
+                            raise
+                        blocked.append(candidate)
+                if last_error is not None:
+                    raise last_error
+                raise RoutingUnavailableError()
+        except TimeoutError:
+            raise RoutingBudgetError() from None
+
+    @staticmethod
+    def _independent(profile, first, second):
+        pair = frozenset((first.target_id, second.target_id))
+        return bool(
+            first.provider_id != second.provider_id
+            and first.account_id != second.account_id
+            and not set(first.quota_scope_ids).intersection(second.quota_scope_ids)
+            and any(frozenset(item) == pair for item in profile.independent_target_pairs)
+        )
+
+    @staticmethod
+    def _raise_no_candidates(decision):
+        reasons = {reason for item in decision.evaluations for reason in item.exclusion_reasons}
+        if "quota_exhausted" in reasons and not reasons.intersection(
+            {"quota_configuration", "unsupported_capability"}
+        ):
+            raise LocalQuotaExhausted()
+        if "quota_configuration" in reasons:
+            raise QuotaConfigurationError()
+        if "unsupported_capability" in reasons:
+            raise UnsupportedCapabilityError()
+        if "security_policy" in reasons:
+            raise NoAuthorizedTargetError()
+        raise RoutingUnavailableError()
+
+    async def _execute(
+        self,
+        request,
+        request_id,
+        target,
+        provider,
+        resolve,
+        authorize,
+        *,
+        route=None,
+        attempt=None,
+        deadline_at=None,
+    ):
+        manager = await asyncio.to_thread(self._get_quota_manager)
+        scopes, verified = target_scopes(self.registry, target, self.settings)
+        enforce_adapter(
+            self.settings,
+            self.registry,
+            target,
+            provider,
+            allow_injected=self.provider is not None or self.provider_factory is not None,
+        )
+        enforce_capabilities(self.settings, self.registry, target, request, manager.estimator)
+        attempt_id = attempt.attempt_id if attempt is not None else uuid.uuid4().hex
+        logical_id = attempt.parent_request_id if attempt is not None else request_id
+        binding = binding_for(self.settings, self.registry, target, scopes, logical_id, attempt_id)
+        request_digest = request_fingerprint(request)
+        reservation, limits = await asyncio.to_thread(
+            manager.reserve, scopes, verified, request, attempt_id, binding=binding
+        )
+        if attempt is not None:
+            attempt.reservation_id = reservation
+        try:
+            with manager.repository.execution_lock(reservation):
+                return await self._execute_reserved(
+                    manager,
+                    scopes,
+                    verified,
+                    reservation,
+                    limits,
+                    request,
+                    target,
+                    provider,
+                    resolve,
+                    authorize,
+                    route,
+                    attempt,
+                    deadline_at,
+                    binding,
+                    request_digest,
+                )
+        except OSError:
+            from zerocost_gateway.domain.errors import QuotaPersistenceError
+
+            try:
+                await asyncio.to_thread(manager.repository.release, reservation)
+            except GatewayError:
+                pass
+            raise QuotaPersistenceError() from None
+
+    def _get_quota_manager(self):
+        with self._quota_init_lock:
+            if self._quota_manager is None:
+                self._quota_manager = manager_for(self.settings, self.registry)
+            return self._quota_manager
+
+    async def _execute_reserved(
+        self,
+        manager,
+        scopes,
+        verified,
+        reservation,
+        limits,
+        request,
+        target,
+        provider,
+        resolve,
+        authorize,
+        route,
+        attempt,
+        deadline_at,
+        binding,
+        request_digest,
+    ):
+        def recheck():
+            if request_fingerprint(request) != request_digest:
+                raise InvalidReservationError()
+            authorize()
+            from zerocost_gateway.providers.gemini_native import GeminiNativeProvider
+
+            if isinstance(provider, GeminiNativeProvider):
+                provider.recheck(request)
+            enforce_adapter(
+                self.settings,
+                self.registry,
+                target,
+                provider,
+                allow_injected=self.provider is not None or self.provider_factory is not None,
+            )
+            enforce_capabilities(self.settings, self.registry, target, request, manager.estimator)
+            current_scopes, current_verified = target_scopes(self.registry, target, self.settings)
+            current = binding_for(
+                self.settings,
+                self.registry,
+                target,
+                current_scopes,
+                binding.logical_request_id,
+                binding.attempt_id,
+            )
+            if current != binding:
+                raise InvalidReservationError()
+            current_limits = manager.policies(current_scopes, current_verified)
+            return current_limits, manager.demand(current_limits, request)
+
+        try:
+            recheck()
+            await asyncio.to_thread(manager.repository.check_cooldowns, scopes)
+            credential = resolve()
+            current_limits, demand = recheck()
+            if deadline_at is not None and self._clock() >= deadline_at:
+                raise RoutingBudgetError()
+            await asyncio.to_thread(
+                manager.repository.dispatch,
+                reservation,
+                binding.target_id,
+                binding=binding,
+                limits=current_limits,
+                demand=demand,
+            )
+            if attempt is not None:
+                attempt.dispatched = True
+        except BaseException:
+            try:
+                await asyncio.to_thread(manager.repository.release, reservation)
+            except GatewayError:
+                pass
+            raise
+        try:
+            # A database lock wait can outlast an attestation; recheck after it.
+            recheck()
+        except BaseException:
+            await asyncio.to_thread(
+                manager.repository.finish,
+                reservation,
+                limits,
+                None,
+                unknown=True,
+                inflight=False,
+                binding=binding,
+            )
+            raise
+        if deadline_at is not None and self._clock() >= deadline_at:
+            await asyncio.to_thread(
+                manager.repository.finish,
+                reservation,
+                limits,
+                None,
+                unknown=True,
+                inflight=False,
+                binding=binding,
+            )
+            raise RoutingBudgetError()
+        started = time.monotonic()
+        try:
+            result = await provider.complete(request, route or target, credential)
+        except BaseException as exc:
+            if attempt is not None and isinstance(exc, GatewayError):
+                self.routing_stats.observe(attempt.target_id, False, time.monotonic() - started)
+                attempt.outcome = exc.code
+            completed = isinstance(
+                exc, (ProviderAuthenticationError, ProviderRateLimitError, ProviderResponseError)
+            )
+            retry_after = (
+                max(exc.retry_after or 0, exc.cooldown_seconds or 0)
+                if isinstance(exc, ProviderRateLimitError)
+                else None
+            )
+            await asyncio.to_thread(
+                manager.repository.finish,
+                reservation,
+                limits,
+                None,
+                unknown=True,
+                inflight=not completed,
+                retry_after=retry_after,
+                target_id=binding.target_id,
+                binding=binding,
+            )
+            raise
+        if attempt is not None:
+            self.routing_stats.observe(attempt.target_id, True, time.monotonic() - started)
+            attempt.outcome = "success"
+        await asyncio.to_thread(
+            manager.repository.finish,
+            reservation,
+            limits,
+            result.usage,
+            retry_after=result.cooldown_seconds,
+            target_id=binding.target_id,
+            binding=binding,
+        )
+        # Validate completed tool calls only after actual usage has been reconciled.
+        if result.tool_calls:
+            names = {tool.function.name for tool in request.tools or []}
+            if (
+                request.tool_choice == "none"
+                or len(result.tool_calls) > self.settings.max_tool_calls
+                or any(
+                    call.function.name not in names
+                    or len(call.function.arguments.encode())
+                    > self.settings.max_tool_arguments_bytes
+                    for call in result.tool_calls
+                )
+            ):
+                raise ProviderResponseError()
+            if isinstance(request.tool_choice, NamedToolChoice) and any(
+                call.function.name != request.tool_choice.function.name
+                for call in result.tool_calls
+            ):
+                raise ProviderResponseError()
+            if len(result.tool_calls) > 1:
+                if self.registry is None:
+                    raise ProviderResponseError()
+                model = self.registry.get_model(target.model_id)
+                if not all(
+                    c.multiple_tool_calls is True
+                    for c in (model.upstream_capabilities, model.gateway_capabilities)
+                ):
+                    raise ProviderResponseError()
+        elif request.tool_choice == "required" or isinstance(request.tool_choice, NamedToolChoice):
+            raise ProviderResponseError()
+        if request.response_format and request.response_format.type in {
+            "json_object",
+            "json_schema",
+        }:
+            try:
+
+                def reject_constant(_):
+                    raise ValueError
+
+                value = json.loads(result.content, parse_constant=reject_constant)
+                if not isinstance(value, dict):
+                    raise ValueError
+                if request.response_format.type == "json_schema":
+                    schema = request.response_format.json_schema.schema_definition
+                    Draft202012Validator(schema).validate(value)
+            except (TypeError, ValueError, RecursionError, JSONSchemaValidationError):
+                raise ProviderResponseError() from None
+        from zerocost_gateway.providers.gemini_native import GeminiNativeProvider
+
+        if isinstance(provider, GeminiNativeProvider):
+            if request_fingerprint(request) != request_digest:
+                raise InvalidReservationError()
+            provider.commit(request)
+        return result
+
+    @staticmethod
+    def _response(alias, result):
+        usage = (
+            None
+            if result.usage is None
+            else {
+                "prompt_tokens": result.usage.prompt_tokens,
+                "completion_tokens": result.usage.completion_tokens,
+                "total_tokens": result.usage.total_tokens,
+            }
+        )
+        message = {"role": "assistant", "content": result.content}
+        if result.tool_calls:
+            message["tool_calls"] = [call.model_dump() for call in result.tool_calls]
+        return {
+            "id": result.id,
+            "object": "chat.completion",
+            "created": result.created,
+            "model": alias,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": result.finish_reason,
+                }
+            ],
+            "usage": usage,
+        }
+
+
+def build_service(settings: Settings) -> CompletionService:
+    from zerocost_gateway.providers.litellm_adapter import LiteLLMProvider
+
+    if settings.registry_file:
+        registry = load_config(settings.registry_file)
+        if any(limit.enabled for limit in registry.config.quota_limits):
+            manager_for(settings, registry)
+        return CompletionService(settings, None, registry=registry)
+    if settings.quota_policy_file:
+        manager_for(settings, None)
+    return CompletionService(
+        settings, LiteLLMProvider(settings.provider_model, settings.provider_timeout_seconds)
+    )

@@ -1,0 +1,42 @@
+# Claude Code instructions
+
+[AGENTS.md](AGENTS.md) is the shared source of engineering rules. Read and follow it; this file only adds session guidance and does not override it.
+
+## Start of every session
+
+1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M06_VALIDATION_REPORT.md`).
+2. Inspect the repository: `git status --short`, `git log` (the repository may still have no commits, so untracked files are real project code).
+3. Work only on the milestone the owner has explicitly authorized. Stop after it, report, and wait. Never start the next milestone and never mark a milestone VALIDATED: only the owner does.
+
+## Architecture and security
+
+- Respect the existing modular monolith (`src/zerocost_gateway/`: api `main.py`, `core/`, `domain/`, `providers/`, `credentials/`, `quotas/`, `routing/`, `security/`, `config/`). Domain code must not import FastAPI or provider SDKs. Details: `docs/ARCHITECTURE.md`, ADRs in `docs/decisions/`.
+- Preserve every invariant in `AGENTS.md`, `docs/SECURITY.md` and `docs/M05_SECURITY.md`: fail closed, no paid fallback, bound reservations for every provider attempt, no fallback after ambiguous failures or streamed output, the gateway never executes tools.
+- Never weaken a security check or a regression assertion to make tests, examples or providers work.
+
+## Credentials and live inference
+
+- Never read, print or request real secrets. Do not open `.env.local`, `.env.owner-local`, `config/*.local.yaml` or other private files; use `.env.example` and `config/*.example.yaml`.
+- Never run live inference. Live smoke tests are owner-operated only ([docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md)); document the exact command for the owner instead.
+
+## Git
+
+- Do not commit, push, stage everything, reset, `git clean`, or do destructive checkouts without explicit owner authorization. Never delete untracked files.
+
+## Local checks (offline)
+
+`uv` is not on the default PATH of this machine; the reviewed environment is `.venv-local` (Python 3.12.16, OpenSSL 3.5.9). Run in a clean environment:
+
+```sh
+env -i PATH=/usr/bin:/bin .venv-local/bin/pytest -q
+env -i PATH=/usr/bin:/bin .venv-local/bin/ruff check .
+env -i PATH=/usr/bin:/bin .venv-local/bin/ruff format --check .
+docker compose config --quiet
+sh scripts/validate_docker.sh   # needs a running Docker daemon; offline, synthetic only
+```
+
+Where `uv` is available (CI), use `uv sync --locked --all-groups` then `uv run --locked --all-groups pytest -v`. Tests block sockets/DNS and must never need real keys.
+
+## Reporting
+
+Write milestone reports in English in `docs/milestones/`. Report actual commands and results; use PASS / FAIL / NOT VERIFIED; distinguish implemented, offline verified, live verified (owner-reported vs observed) and planned.

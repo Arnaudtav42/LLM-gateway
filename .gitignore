@@ -1,0 +1,35 @@
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.secret
+secrets/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+# SQLite WAL/SHM sidecars and quota initialization locks hold live accounting state.
+*.sqlite-*
+*.sqlite3-*
+*.init.lock
+recordings/
+records/
+__pycache__/
+*.py[cod]
+.venv/
+.venv-local/
+.runtime/
+.pytest_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+coverage.xml
+build/
+dist/
+*.egg-info/
+# Local registry may contain sensitive operational metadata; never store secrets in YAML.
+config/*.local.yaml
+config/*.local.yml
+data/
+.quota-locks/

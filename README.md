@@ -1,0 +1,84 @@
+# ZeroCost LLM Gateway
+
+A self-hosted modular gateway for authorized free-tier remote LLM inference. It does not host models. M06 adds client-executed function tools, bounded structured output, OpenAI-compatible SSE and opt-in Gemini native tool continuation for explicitly asserted models (offline verified only). M05 consolidates zero-cost authorization and binds reservations to their intended dispatch. M04 adds deterministic virtual-model routing and explicitly constrained fallback. M03 adds persistent local quota accounting, atomic reservations and recovery. M02 adds a configuration-driven registry, target-bound credentials and Groq, Gemini and OpenRouter adapters to the OpenAI-compatible text API. Groq live inference is owner-confirmed; Gemini and OpenRouter are verified offline only. No provider is enabled by default. M00–M05 are owner-validated within their offline scope; M06 remains READY_FOR_REVIEW pending owner-operated live validation (see the [roadmap](docs/ROADMAP.md)).
+
+## Install and run
+
+Install Python 3.12 and [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv sync --locked --all-groups
+uv run --locked uvicorn zerocost_gateway.main:app --host 127.0.0.1 --port 8000
+```
+
+`GET /health` and `GET /version` remain public. `GET /v1/models` and `POST /v1/chat/completions` require `Authorization: Bearer <gateway key>`, configured separately as `ZEROCOST_GATEWAY_API_KEY`. An unset key blocks protected endpoints. The service can start without keys or external network access. `.env.example` is illustrative and not automatically loaded.
+
+`/v1/models` lists configured, authorized and policy-eligible aliases; a listing does not guarantee remaining quota. Completion supports text, function tools, tool results and OpenAI-compatible SSE for explicitly enabled compatible registry models. JSON-object and a bounded subset of JSON Schema output are available for explicitly verified models. Gemini tool continuation requires an explicit per-model `gemini_signature_policy` and is non-streaming only; without it, and for other unsupported combinations, requests fail closed. Requests, tools and output tokens have finite limits. Usage is `null` when unavailable. Errors use `{"error":{"message":...,"type":...,"code":...,"param":null}}`; client authentication failures are 401, provider authentication failures are 502, and policy rejections are 403.
+
+## Live configuration and billing
+
+Live use requires an authorized account and credential and independent verification of current model availability, account free-tier eligibility, effective provider-side billing protection and quota scopes. Configuration must bind current evidence to the exact target. See [.env.example](.env.example) and [registry setup](docs/M02_CONFIGURATION.md). The guard rejects stale or missing verification, unapproved models, unknown policies, invalid secrets, disabled live execution and enabled paid fallback. Mock, replay and record modes are not implemented and cannot silently execute live. It does **not** independently check the provider account or verify that the evidence exists. A local Boolean or evidence string is not proof of provider-side protection. SQLite quotas enforce configured local limits but cannot see provider usage from other clients.
+
+On 2026-12-01, [Groq's model list](https://console.groq.com/docs/models) included `openai/gpt-oss-20b`, its [rate-limit documentation](https://console.groq.com/docs/rate-limits) showed a free-plan entry, and its [LiteLLM documentation](https://console.groq.com/docs/litellm) showed the `groq/` provider prefix. [Billing documentation](https://console.groq.com/docs/billing-faqs) distinguishes Free and paid Developer plans. None verifies a particular account. The implementation uses the official Groq API endpoint. The owner reports that a localhost smoke request returned HTTP 200 and subsequently appeared on the Groq usage dashboard. This was not independently observed; no response content, latency or token usage was supplied.
+
+Strict zero-cost operation requires effective provider-side billing controls. Local checks and estimates cannot guarantee that an external provider will not charge. See [SECURITY.md](docs/SECURITY.md).
+
+For the current owner-operated, provider-by-provider live validation procedure, see [docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md). For the original M01 owner-attested localhost-only path, see the [M01-V.1 validation report](docs/milestones/M01_VALIDATION_REPORT.md). It documents scoped evidence, expiry, a dedicated loopback launcher, hidden local credential entry, and the one-request smoke command. Do not run it in CI. The normal application entry point does not permit owner-attested execution.
+
+## Multi-provider registry (M02)
+
+[Registry setup](docs/M02_CONFIGURATION.md) describes accounts, optional projects, environment secret references, explicit targets, shared quota-scope associations, provider-specific evidence and an owner-only smoke command. Set `ZEROCOST_REGISTRY_FILE` to opt in; otherwise the existing M01 Groq environment configuration continues to work. The [example](config/gateway.example.yaml) is illustrative and disabled. Gemini and OpenRouter require separate account/model evidence and credentials; neither has been live verified. Registry changes require restart. The smoke client accepts `--model <public-alias>`.
+
+## Quota configuration
+
+Live execution now requires explicitly configured quota scopes and limits, including on the legacy Groq path. See [M03 quotas](docs/M03_QUOTAS.md) for the mandatory migration, SQLite persistence, estimator limitations and local read-only inspection. Local counters are not authoritative provider usage; no quota values in the examples describe a real provider.
+
+## Security configuration (M05)
+
+[Dispatch security and migration](docs/M05_SECURITY.md) describes the common evidence policy, new legacy and OpenRouter verification fields, target-bound reservations, and safe operator recovery. Existing configurations require review before live use; the gateway cannot independently guarantee provider billing protection.
+
+## Virtual models and routing
+
+[Routing setup](docs/M04_ROUTING.md) documents explicit virtual aliases, mandatory checks, strategy weights, attempt and deadline limits, conservative fallback and read-only inspection. The response `model` is the selected physical public alias. Examples are disabled, and real-provider routing has not been live-verified.
+
+## Agent compatibility (M06, READY_FOR_REVIEW)
+
+[Agent setup and limitations](docs/M06_AGENT_COMPATIBILITY.md) describes model-specific capability assertions, local tool execution, physical-alias pinning, structured outputs, stream accounting and owner-only examples. Gemini non-streaming tool continuation uses opt-in native metadata preservation; Gemini tool streaming remains disabled. Agent paths have offline synthetic coverage only. Automated tests never use live providers.
+
+## OpenAI SDK example
+
+With the separate OpenAI Python SDK installed and an authorized target configured:
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8000/v1",
+    api_key=os.environ["ZEROCOST_GATEWAY_API_KEY"],
+    max_retries=0,
+)
+response = client.chat.completions.create(
+    model=os.environ["ZEROCOST_PUBLIC_MODEL"],
+    messages=[{"role": "user", "content": "Hello"}],
+    max_tokens=64,
+)
+print(response.choices[0].message.content)
+```
+
+## Tests and Docker
+
+```sh
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked pytest -v
+docker compose up --build
+```
+
+`sh scripts/validate_docker.sh` reproducibly validates the image offline with synthetic data ([details](docs/TESTING.md#m06-v-operational-validation)). Tests block socket connections and DNS and use injected fake providers or HTTP mock transports; they require no credentials. Compose binds localhost only. Building requires the base images and locked packages. The gateway image runs as a non-root user.
+
+## Scope and license
+
+The registry is startup-loaded; hot reload, cache, record/replay and public mock mode are not implemented. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Copyright 2026 Arnaudtav42; see [NOTICE](NOTICE). Third-party dependencies keep their own licenses.

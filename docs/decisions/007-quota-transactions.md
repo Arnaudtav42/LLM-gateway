@@ -1,0 +1,7 @@
+# ADR 007: SQLite quota transactions and local crash recovery
+
+- **Status:** Accepted for M03 review; owner validation pending.
+- **Context:** Multiple authorized targets can share overlapping local limits. A process-local lock cannot safely coordinate independent connections, and provider consumption may be unknowable after interruption.
+- **Decision:** Store reservations and entries in SQLite with WAL, foreign keys, a bounded busy timeout and `BEGIN IMMEDIATE` around multi-limit checking and insertion. Persist DISPATCHED before provider execution. Use POSIX per-reservation locks on a single local host to identify orphaned dispatched work, preserve unknown consumption and keep uncertain concurrent slots reserved. Store UTC times and reject clock regressions. Use bounded cleanup only after relevant windows expire.
+- **Alternatives:** In-memory locks/counters lose state and race across workers; a remote coordination service adds infrastructure beyond this modular monolith; assuming failed calls consumed zero risks oversubscription.
+- **Consequences:** Local single-host operations remain simple, but SQLite writes serialize. Filesystem locking and durable storage are required; unknown slots can require human intervention. Operators must supply verified policy boundaries and provider-side controls. No quota design can compensate for deleted/rolled-back accounting or unrelated external account use.

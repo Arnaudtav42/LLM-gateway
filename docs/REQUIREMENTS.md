@@ -1,0 +1,69 @@
+# Requirements and traceability
+
+M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07–M09 requirements are design targets. Only M01 Groq live inference has owner-reported evidence. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
+
+| ID | Requirement | Milestone |
+| --- | --- | --- |
+| FR-001 | Provide credential-free health and package-version endpoints. | M00 |
+| FR-002 | Provide an OpenAI-compatible chat completions and model listing interface. | M01 |
+| FR-003 | Support provider abstraction, multiple providers and models, and authorized accounts, organizations, projects and secret references. | M01, M02 |
+| FR-004 | Represent provider-defined shared and independent quota scopes and reserve all applicable limits atomically. | M03 |
+| FR-005 | Select capability-aware, quota-aware authorized targets with safe automatic fallback. | M04 |
+| FR-006 | Enforce verified free-only policy on every live attempt. | M05 |
+| FR-007 | Support tool calling and streaming with compatible clients. | M06 |
+| FR-008 | Support exact response cache and opt-in record, offline replay and deterministic offline mock. | M07 |
+| FR-009 | Supply structured sanitized logging, metrics and reliability controls. | M08 |
+| NFR-001 | Use a modular monolith, asynchronous external I/O and framework-independent domain logic. | M00, M01 |
+| NFR-002 | Deploy as one service with Docker and SQLite for initial persistence. | M00, M02 |
+| NFR-003 | Verify provider pricing, eligibility and limits before live use; these may change. | M05, M09 |
+| SEC-001 | Keep provider credentials server-side via secret references; never commit or log keys or unnecessary account IDs. | M00, M02 |
+| SEC-002 | Require authorized provider/account selection; do not automate account creation or bypass provider limits. | M00, M02, M04 |
+| SEC-003 | Fail closed for unknown billing, eligibility or stale pricing; never automatically enable paid fallback. | M00, M05 |
+| SEC-004 | Disable live inference and sensitive payload logging by default; recording requires opt-in. | M00, M05, M07 |
+| SEC-005 | Protect against cross-account access, quota races, untrusted responses and sensitive recordings. | M02, M03, M07, M09 |
+| TEST-001 | Run meaningful automated tests without provider credentials or live inference in CI. | M00–M09 |
+| TEST-002 | Exercise quota concurrency, fallback, timeout, streaming, security and tool compatibility. | M03–M09 |
+| TEST-003 | Run live smoke tests only explicitly and outside CI after eligibility and billing verification. | M09 |
+
+## M02 implementation traceability
+
+- **FR-M02-01:** Startup configuration represents providers, accounts, projects, credentials, models and explicit targets (M02).
+- **FR-M02-02:** A public alias resolves to one configured target; no automatic routing (M02; virtual models M04).
+- **FR-M02-03:** Shared and overlapping provider quota scopes are retained without accounting (M02; enforcement M03).
+- **FR-M02-04:** Groq, Gemini Developer API and OpenRouter use explicitly configured adapters (M02; new providers later).
+- **SEC-M02-01:** Target-bound, unexpired billing and eligibility evidence is required before resolving an explicit environment secret (M02; comprehensive enforcement M05).
+- **SEC-M02-02:** Fixed provider endpoints, one attempt, no credential discovery or automatic paid fallback (M02).
+- **SEC-M02-03:** Owner attestations require loopback local development and expire within 24 hours (M02).
+- **TEST-M02-01:** Offline mocks cover isolation, cross-references, negative policy paths and provider transports (M02).
+
+## M03 implementation traceability
+
+- **FR-M03-01:** Resolve all explicitly configured and inferable provider quota scopes; reserve all configured limits atomically in persistent local SQLite (M03).
+- **FR-M03-02:** Reconcile actual, estimated and provider-admission usage conservatively, and retain unknown consumption (M03).
+- **FR-M03-03:** Expose read-only local quota snapshots without secrets or provider-capacity claims (M03).
+- **SEC-M03-01:** Every live path, including legacy configuration, requires authorized quota reservation and durable dispatch (M03).
+- **TEST-M03-01:** Exercise quota concurrency, failures, recovery, window boundaries and offline API behavior (M03).
+
+## M04 implementation traceability
+
+- **FR-M04-01:** Resolve configured virtual aliases to explicit, bounded target lists; preserve exact physical aliases (M04).
+- **FR-M04-02:** Apply security, capability and quota filters before deterministic scoring and reservation (M04).
+- **FR-M04-03:** Permit only bounded 429 fallback between explicitly owner-asserted independent targets; stop on ambiguous outcomes (M04).
+- **SEC-M04-01:** Reauthorize and reserve each attempt and atomically recheck cooldown before dispatch (M04).
+- **TEST-M04-01:** Exercise fallback, quota races, deadlines and confidentiality offline (M04).
+
+## M05 implementation traceability
+
+- **SEC-M05-01:** Normalize legacy and registry evidence into common fail-closed authorization with explicit evidence source and local-owner restrictions (M05).
+- **SEC-M05-02:** Bind each dispatch reservation to its logical request, unique attempt, configured target, scopes and current demand (M05).
+- **SEC-M05-03:** Recheck capabilities, quotas, authorization, adapter and cooldown before every provider invocation, including fallback (M05).
+- **SEC-M05-04:** Restrict provider endpoints, secrets and request parameters and require verified OpenRouter per-request zero pricing (M05).
+- **TEST-M05-01:** Exercise adversarial dispatch, evidence, outbound transport and fallback scenarios without live access (M05).
+
+## M06 implementation traceability
+
+- **FR-M06-01:** Accept bounded function definitions and complete, unambiguous tool histories; tools execute only in the client (M06).
+- **FR-M06-02:** Route only to explicitly asserted model capabilities and return the physical alias for subsequent turns (M06).
+- **FR-M06-03:** Support permitted JSON formats and OpenAI-compatible SSE without fabricating usage or retrying partial streams (M06).
+- **SEC-M06-01:** Preserve the M05 guard and bound quota reservation on every agent or stream attempt (M06).
+- **TEST-M06-01:** Verify SDK/framework compatibility and failure accounting without live inference (M06).

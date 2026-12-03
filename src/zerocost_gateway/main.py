@@ -1,0 +1,184 @@
+"""Operational and authenticated compatibility endpoints."""
+
+import hmac
+from importlib.metadata import version
+from ipaddress import ip_address
+
+from fastapi import Depends, FastAPI, Header, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from zerocost_gateway.core.service import CompletionService, build_service
+from zerocost_gateway.domain.contracts import CompletionRequest
+from zerocost_gateway.domain.errors import (
+    AuthenticationError,
+    GatewayError,
+    LocalQuotaExhausted,
+    ProviderRateLimitError,
+)
+from zerocost_gateway.settings import Settings
+
+
+class RequestSizeLimit:
+    def __init__(self, app, limit: int):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/v1/chat/completions":
+            return await self.app(scope, receive, send)
+        chunks, size = [], 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                return
+            size += len(message.get("body", b""))
+            if size > self.limit:
+                response = JSONResponse(
+                    {
+                        "error": {
+                            "message": "Request body too large.",
+                            "type": "invalid_request_error",
+                            "code": "request_too_large",
+                            "param": None,
+                        }
+                    },
+                    status_code=413,
+                )
+                return await response(scope, receive, send)
+            chunks.append(message.get("body", b""))
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        delivered = False
+
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        return await self.app(scope, replay, send)
+
+
+def is_loopback_request(request: Request) -> bool:
+    """Accept only direct local connections; never trust forwarded addresses."""
+    if any(
+        header.lower() in {b"forwarded", b"x-forwarded-for", b"x-real-ip", b"x-forwarded-host"}
+        for header, _ in request.scope.get("headers", [])
+    ):
+        return False
+    client, server = request.scope.get("client"), request.scope.get("server")
+    try:
+        return bool(
+            client
+            and server
+            and ip_address(client[0]).is_loopback
+            and ip_address(server[0]).is_loopback
+        )
+    except (ValueError, TypeError):
+        return False
+
+
+def create_app(
+    settings: Settings | None = None,
+    service: CompletionService | None = None,
+    *,
+    local_development: bool = False,
+) -> FastAPI:
+    settings = settings if settings is not None else Settings()
+    app = FastAPI(title="ZeroCost LLM Gateway", version=version("zerocost-gateway"))
+    app.state.settings = settings
+    app.state.service = service or build_service(settings)
+    app.add_middleware(RequestSizeLimit, limit=settings.max_request_bytes)
+
+    async def authenticate(authorization: str | None = Header(default=None)):
+        expected = settings.gateway_api_key.get_secret_value() if settings.gateway_api_key else ""
+        scheme, _, supplied = (authorization or "").partition(" ")
+        if (
+            not expected
+            or scheme.lower() != "bearer"
+            or not supplied
+            or not hmac.compare_digest(supplied.encode(), expected.encode())
+        ):
+            raise AuthenticationError()
+        return app.state.service.client_identity(supplied)
+
+    @app.exception_handler(GatewayError)
+    async def gateway_error(request: Request, exc: GatewayError):
+        headers = {}
+        if isinstance(exc, AuthenticationError):
+            headers["WWW-Authenticate"] = "Bearer"
+        if (
+            isinstance(exc, (ProviderRateLimitError, LocalQuotaExhausted))
+            and exc.retry_after is not None
+        ):
+            headers["Retry-After"] = str(exc.retry_after)
+        return JSONResponse(
+            {
+                "error": {
+                    "message": exc.message,
+                    "type": exc.error_type,
+                    "code": exc.code,
+                    "param": None,
+                }
+            },
+            status_code=exc.status,
+            headers=headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            {
+                "error": {
+                    "message": "Invalid or unsupported request parameters.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                    "param": None,
+                }
+            },
+            status_code=400,
+        )
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "service": "zerocost-gateway"}
+
+    @app.get("/version")
+    async def get_version() -> dict[str, str]:
+        return {"version": version("zerocost-gateway")}
+
+    @app.get("/v1/models", dependencies=[Depends(authenticate)])
+    async def models(request: Request):
+        return {
+            "object": "list",
+            "data": [
+                {"id": model, "object": "model", "created": 0, "owned_by": "zerocost-gateway"}
+                for model in app.state.service.available_models(
+                    owner_attested_local=local_development and is_loopback_request(request)
+                )
+            ],
+        }
+
+    @app.post("/v1/chat/completions", dependencies=[Depends(authenticate)])
+    async def completions(
+        body: CompletionRequest, request: Request, client_identity: bytes = Depends(authenticate)
+    ):
+        if body.stream:
+            from zerocost_gateway.core.streams import StreamSink
+
+            sink = await StreamSink().start(
+                app.state.service, body, local_development and is_loopback_request(request)
+            )
+            return StreamingResponse(sink.events(), media_type="text/event-stream")
+        return await app.state.service.complete(
+            body,
+            owner_attested_local=local_development and is_loopback_request(request),
+            client_identity=client_identity,
+        )
+
+    return app
+
+
+app = create_app()
