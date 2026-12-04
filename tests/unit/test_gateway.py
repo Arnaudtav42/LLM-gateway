@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from zerocost_gateway.core.service import CompletionService
 from zerocost_gateway.domain.contracts import CompletionRequest
 from zerocost_gateway.domain.errors import (
+    ExecutionModeUnavailableError,
     ModelNotFoundError,
     ProviderAuthenticationError,
     ProviderRateLimitError,
@@ -62,8 +63,8 @@ def test_credential_resolution():
     [
         {"live_inference_enabled": False},
         {"execution_mode": "mock"},
-        {"execution_mode": "replay"},
-        {"execution_mode": "record"},
+        # M07.1: replay and record moved to test_unavailable_modes_never_call_provider,
+        # which expects the explicit ExecutionModeUnavailableError instead.
         {"paid_fallback_enabled": True},
         {"billing_policy": "unknown"},
         {"account_eligibility": "unknown"},
@@ -89,6 +90,18 @@ async def test_guard_rejections_do_not_call_provider(verified_settings, changes)
     with pytest.raises(ZeroCostPolicyError):
         await service.complete(request(max_tokens=16))
     assert fake.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["replay", "record"])
+async def test_unavailable_modes_never_call_provider(verified_settings, mode):
+    """M07.1: an explicit 501, never a fallback to mock or live, never a credential."""
+    settings = verified_settings.model_copy(update={"execution_mode": mode})
+    fake, resolved = FakeProvider(), []
+    service = CompletionService(settings, fake, lambda reference: resolved.append(reference))
+    with pytest.raises(ExecutionModeUnavailableError):
+        await service.complete(request(max_tokens=16))
+    assert fake.calls == 0 and resolved == []
 
 
 @pytest.mark.asyncio

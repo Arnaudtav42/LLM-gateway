@@ -1,6 +1,6 @@
 # Requirements and traceability
 
-M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07–M09 requirements are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
+M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07.1 implements the execution-mode policy and the deterministic offline mock part of FR-008; the rest of M07 and M08–M09 are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
 
 | ID | Requirement | Milestone |
 | --- | --- | --- |
@@ -67,3 +67,12 @@ M00–M06 requirements are implemented and offline tested (see the traceability 
 - **FR-M06-03:** Support permitted JSON formats and OpenAI-compatible SSE without fabricating usage or retrying partial streams (M06).
 - **SEC-M06-01:** Preserve the M05 guard and bound quota reservation on every agent or stream attempt (M06).
 - **TEST-M06-01:** Verify SDK/framework compatibility and failure accounting without live inference (M06).
+
+## M07.1 implementation traceability
+
+- **FR-M07-01:** The execution mode comes only from trusted configuration. MOCK is the default; REPLAY and RECORD refuse explicitly; LIVE is unchanged (`test_execution_modes_m07.py`).
+- **FR-M07-02:** The deterministic mock serves eight fixed scenarios through the OpenAI-compatible contract (`test_mock_engine.py`, the offline example tests).
+- **SEC-M07-01:** Offline modes never reach a provider adapter, HTTP client, DNS, credential, quota database, cooldown or routing statistic, and never silently enable live. Contradictory configurations are refused at startup (`test_execution_modes_m07.py`, `scripts/validate_docker.sh`).
+- **SEC-M07-02:** Gateway authentication and request limits stay mandatory offline. Clients cannot select modes or scenarios, and mock output is marked synthetic.
+- **SEC-M07-03:** The public alias prefix `mock-` is reserved for synthetic scenarios. Live configurations using it are refused, and reserved aliases never reach a live provider (`test_mock_namespace_m07.py`).
+- **Not yet implemented:** RECORD, REPLAY, exact cache, the SEC-004 recording opt-in and SEC-005 recording protection (M07.2+).

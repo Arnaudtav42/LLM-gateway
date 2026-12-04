@@ -4,9 +4,11 @@
 # Builds the production image and checks, in containers started with
 # --network none and only synthetic configuration and credentials:
 #   non-root UID 10001, /health, /version, 401 authentication denial,
-#   blocked egress, absence of optional example dependencies, one bound
-#   quota reservation through the real completion service (injected fake
-#   provider), and persistence after the container is replaced.
+#   blocked egress, absence of optional example dependencies, the default
+#   MOCK execution mode over HTTP (M07.1: deterministic synthetic responses,
+#   no quota database), one bound quota reservation through the real
+#   completion service (injected fake provider, explicit in-process LIVE
+#   settings), and persistence after the container is replaced.
 #
 # It creates only uniquely named, labelled resources and removes only those,
 # also on interruption. It never mounts private configuration or real keys.
@@ -59,16 +61,16 @@ command -v docker >/dev/null 2>&1 || fail "docker CLI not found"
 docker info >/dev/null 2>&1 || fail "Docker daemon unavailable"
 [ -f "$PROBE" ] || fail "missing $PROBE"
 
-log "1/7 docker compose config"
+log "1/8 docker compose config"
 docker compose config --quiet || fail "compose configuration invalid"
 
-log "2/7 build production image $IMAGE"
+log "2/8 build production image $IMAGE"
 IMAGE_BUILT=1
 docker build --label "$LABEL" -t "$IMAGE" . || fail "image build failed"
 [ "$(docker image inspect -f '{{.Config.User}}' "$IMAGE")" = "gateway" ] \
     || fail "image does not declare the non-root gateway user"
 
-log "3/7 create isolated volume $VOLUME"
+log "3/8 create isolated volume $VOLUME"
 docker volume create --label "$LABEL" "$VOLUME" >/dev/null
 VOLUME_CREATED=1
 
@@ -99,19 +101,22 @@ probe() {
 }
 
 FIRST="${RUN_ID}-first"
-log "4/7 start first container (no network, read-only root, no capabilities)"
+log "4/8 start first container (no network, read-only root, no capabilities)"
 start "$FIRST"
 
-log "5/7 runtime, endpoint and authentication checks"
+log "5/8 runtime, endpoint and authentication checks"
 probe "$FIRST" runtime "$GATEWAY_KEY" || fail "runtime checks"
 
-log "6/7 bound reservation through the completion service (synthetic, fake provider)"
+log "6/8 default MOCK mode over HTTP (offline, synthetic gateway key only)"
+probe "$FIRST" mock "$GATEWAY_KEY" || fail "mock checks"
+
+log "7/8 bound reservation through the completion service (synthetic, fake provider)"
 OUTPUT="$(probe "$FIRST" reserve)" || fail "reservation check"
 printf '%s\n' "$OUTPUT" | grep -v '^RESERVATION_ID='
 RESERVATION_ID="$(printf '%s\n' "$OUTPUT" | sed -n 's/^RESERVATION_ID=\([0-9a-f]\{32\}\)$/\1/p')"
 [ -n "$RESERVATION_ID" ] || fail "no reservation identifier returned"
 
-log "7/7 replace container and verify persistence"
+log "8/8 replace container and verify persistence"
 docker rm -f "$FIRST" >/dev/null
 SECOND="${RUN_ID}-second"
 start "$SECOND"

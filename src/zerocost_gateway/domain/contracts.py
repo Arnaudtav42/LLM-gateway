@@ -8,6 +8,15 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+# M07.1: public aliases starting with "mock-" belong only to the synthetic offline
+# scenarios. Matching ignores case so that no live alias can imitate a mock alias
+# (aliases are otherwise matched exactly, without normalization).
+RESERVED_MOCK_ALIAS_PREFIX = "mock-"
+
+
+def is_reserved_mock_alias(alias) -> bool:
+    return isinstance(alias, str) and alias.casefold().startswith(RESERVED_MOCK_ALIAS_PREFIX)
+
 
 def validate_schema(schema: dict, max_bytes: int = 16384, max_depth: int = 16) -> None:
     """Bound untrusted schemas and prohibit reference resolution entirely."""

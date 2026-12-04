@@ -81,10 +81,22 @@ uv run --locked pytest -v
 docker compose up --build
 ```
 
+### Offline mock (M07.1)
+
+`ZEROCOST_EXECUTION_MODE=mock` is the default. It is fully synthetic: it needs no provider key and makes no network call. Only the gateway key is required:
+
+```sh
+ZEROCOST_GATEWAY_API_KEY=<any-local-test-value> uvicorn zerocost_gateway.main:app --host 127.0.0.1 --port 8000
+ZEROCOST_GATEWAY_API_KEY=<same-value> python examples/mock_offline.py            # OpenAI SDK
+ZEROCOST_GATEWAY_API_KEY=<same-value> python examples/mock_offline.py --client langchain
+```
+
+Scenario aliases: `mock-text`, `mock-agent`, `mock-json`, `mock-rate-limit`, `mock-unavailable`, `mock-timeout`, `mock-invalid`, `mock-truncated`. Responses carry `X-ZeroCost-Synthetic: mock` and report `usage: null`. The prefix `mock-` is reserved: live registry and legacy aliases using it are refused at startup. Streaming is not mocked. See [execution modes](docs/ARCHITECTURE.md#m071-execution-modes-and-deterministic-mock).
+
 `sh scripts/validate_docker.sh` reproducibly validates the image offline with synthetic data ([details](docs/TESTING.md#m06-v-operational-validation)). Tests block socket connections and DNS and use injected fake providers or HTTP mock transports; they require no credentials. Compose binds localhost only. Building requires the base images and locked packages. The gateway image runs as a non-root user.
 
 ## Scope and license
 
-The registry is startup-loaded; hot reload, cache, record/replay and public mock mode are not implemented. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.
+The registry is startup-loaded. Hot reload, cache and record/replay are not implemented; REPLAY and RECORD return 501 `execution_mode_unavailable`. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.
 
 Licensed under the [Apache License, Version 2.0](LICENSE). Copyright 2026 Arnaudtav42; see [NOTICE](NOTICE). Third-party dependencies keep their own licenses.

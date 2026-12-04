@@ -2,7 +2,7 @@
 
 ## Current implementation and target
 
-The modular monolith implements authenticated completions, a provider registry, scoped SQLite quota accounting, bounded routing and per-attempt security enforcement. M06 adds offline-verified agent paths for explicitly configured compatible Groq and OpenRouter models and text streaming for all three adapters. Owner-reported live evidence (M06-V, 2026-12-04) covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); other paths, including Gemini and OpenRouter streaming and OpenRouter tools, remain live-unverified or deferred. Cloudflare, cache and record/replay remain planned. Model eligibility, pricing, availability and account limits require current verification before live use. The diagrams and domain descriptions below include target design; milestone updates distinguish implemented behavior.
+The modular monolith implements authenticated completions, a provider registry, scoped SQLite quota accounting, bounded routing and per-attempt security enforcement. M06 adds offline-verified agent paths for explicitly configured compatible Groq and OpenRouter models and text streaming for all three adapters. Owner-reported live evidence (M06-V, 2026-12-04) covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); other paths, including Gemini and OpenRouter streaming and OpenRouter tools, remain live-unverified or deferred. M07.1 implements execution-mode selection and the deterministic offline MOCK engine (see [M07.1 execution modes](#m071-execution-modes-and-deterministic-mock)); Cloudflare, cache and record/replay remain planned. Model eligibility, pricing, availability and account limits require current verification before live use. The diagrams and domain descriptions below include target design; milestone updates distinguish implemented behavior.
 
 ```mermaid
 flowchart LR
@@ -47,7 +47,7 @@ flowchart TD
   M -->|eligible failure before streaming| H
 ```
 
-Each fallback attempt repeats authorization, quota reservation and Zero Cost Guard checks. Do not retry or switch provider after any streaming response has been partially delivered. MOCK returns deterministic synthetic data and REPLAY returns an existing recording, both with no external network; missing recordings are explicit errors and neither falls back to LIVE. RECORD invokes an authorized live request and stores a response only by explicit opt-in. LIVE invokes an authorized external request. Cache/replay hits must still respect authentication, authorization, privacy, and request matching. These modes are unimplemented.
+Each fallback attempt repeats authorization, quota reservation and Zero Cost Guard checks. Do not retry or switch provider after any streaming response has been partially delivered. MOCK returns deterministic synthetic data and REPLAY returns an existing recording, both with no external network; missing recordings are explicit errors and neither falls back to LIVE. RECORD invokes an authorized live request and stores a response only by explicit opt-in. LIVE invokes an authorized external request. Cache/replay hits must still respect authentication, authorization, privacy, and request matching. M07.1 implements MOCK and the explicit refusal of REPLAY and RECORD; recording, replay storage and cache are unimplemented.
 
 Exhausted quota or unsupported capability returns an explicit error if no eligible target remains. Invalid credentials are excluded and surfaced safely; provider rate limits may trigger another authorized eligible target only after respecting limits. Timeouts and unknown request consumption must be accounted for conservatively, with reservations reconciled according to evidence rather than assuming no usage. Missing replay is an error. Unknown or expired pricing, unverified billing or authorization fails closed. Untrusted provider errors are sanitized; expose stable OpenAI-compatible error shapes where practical, avoid leaking credentials and internal details, and distinguish retryable failures from policy denial. No retry after partial streaming delivery.
 
@@ -118,3 +118,75 @@ Bounded function definitions and tool histories remain data; the client executes
 ## M06.1 Gemini native continuation
 
 An explicitly configured Gemini signature policy selects the fixed native `generateContent` adapter for non-streaming requests. A bounded in-memory store retains original ordered assistant parts and binds them by HMAC to the authenticated principal, exact target and conversation prefix. Subsequent tool results are mapped back to the original function calls in native order. Metadata and native-body demand are checked through the existing authorization, reservation and dispatch path. Missing or expired state fails closed; no signature is fabricated. This is a per-process continuation aid, not a general session API. See [ADR 010](decisions/010-gemini-continuation.md).
+
+## M07.1 execution modes and deterministic mock
+
+`ZEROCOST_EXECUTION_MODE` is trusted operator configuration (`security/modes.py`). No header, body field, tool argument, prompt or alias can select or change it: unknown body fields fail validation, and mode headers are ignored.
+
+| Mode | Implemented behaviour (M07.1) | Never |
+| --- | --- | --- |
+| `mock` (default) | Deterministic synthetic responses for the fixed scenario aliases. `/v1/models` lists only those aliases. A configured live alias returns 403 `zero_cost_policy` (`dispatch_denied`); any other alias returns 404. | Provider adapter, HTTP client, DNS, credential lookup, quota database or reservation, cooldown, routing statistic, evidence check |
+| `replay`, `record` | `/v1/models` and every completion return 501 `execution_mode_unavailable` until M07.3. | Fallback to `mock` or `live`, credential, dispatch, persistence |
+| `live` | The M06 behaviour, unchanged. | Mock aliases (they are unknown, 404) |
+
+Startup (`build_service`) refuses contradictory offline configurations: `LIVE_INFERENCE_ENABLED=true`, `PAID_FALLBACK_ENABLED=true`, `REGISTRY_FILE` or `QUOTA_POLICY_FILE` with an offline mode. In an offline mode, it builds a service with no provider, registry or quota manager. LIVE startup is unchanged.
+
+Network isolation is structural. The mock path returns before any live code: `CompletionService.complete` routes MOCK to `core/mock.py`, which performs no I/O. `require_live_dispatch` additionally refuses every non-LIVE mode at the live entry points (`complete`, `_registry_complete`, `_execute`). It does this independently of the evidence guard, which still refuses non-LIVE modes as before. No socket is patched in production code.
+
+### Offline authorization: shared and mode-specific checks
+
+| Check | MOCK | LIVE |
+| --- | --- | --- |
+| Gateway Bearer authentication, request body size limit, request schema (`CompletionRequest`) | shared | shared |
+| `enforce_request_limits` (schema bytes and depth, tool count and size, tool arguments and results) | shared | shared, via `enforce_capabilities` |
+| `max_tokens` ≤ `ZEROCOST_MAX_OUTPUT_TOKENS` | 400 `invalid_request` | 403 `unsafe_request_bounds` |
+| Alias authorization | fixed mock catalog | registry or legacy target |
+| Scenario capability (tools, JSON, text) | per scenario, 400 `unsupported_capability` | registry capabilities |
+| Result post-check (tool calls, JSON output) | shared `_post_check` | shared `_post_check` |
+| Provider keys, pricing, billing evidence, quota scopes, credential | not required, never read | required |
+
+MOCK never grants live access, and clients cannot register scenarios or authorize aliases.
+
+### Scenarios
+
+| Alias | Scenario | Result |
+| --- | --- | --- |
+| `mock-text` | text-success | Fixed text; cut to the budget with `finish_reason=length` when the budget is smaller. |
+| `mock-agent` | tool-success | Exactly one declared function. First turn: one call (`call_mock_<digest>`) with arguments synthesized from the schema subset. After the tool result: fixed text (`tool_choice` `auto` or `none`). |
+| `mock-json` | structured-output | Requires `json_object` (`{"result":"synthetic"}`) or `json_schema` in the supported subset. Refuses unsupported schemas or a budget that cannot hold the whole document. |
+| `mock-rate-limit` | rate-limit | 429 `provider_rate_limit`, `Retry-After: 1`. No cooldown is recorded. |
+| `mock-unavailable` | provider-unavailable | 503 `provider_unavailable`. |
+| `mock-timeout` | timeout | 504 `provider_timeout`, immediately, with no sleep. |
+| `mock-invalid` | invalid-response | A malformed payload rejected by the live `normalize_response`: 502 `provider_response`. |
+| `mock-truncated` | truncated-response | Exactly `max_tokens × 4` UTF-8 bytes, `finish_reason=length`. |
+
+Supported schema subset: `type` (a single string), `properties`, `required`, boolean `additionalProperties`, `items`, `enum`, `const`, `minLength`/`maxLength` (≤ 256), `minItems` (≤ 8)/`maxItems`, numeric `minimum`/`maximum`, `title` and `description`. The output is validated against the schema before it is returned.
+
+The synthetic budget unit is one output token = 4 UTF-8 bytes. `usage` is always `null`, because the mock consumes nothing and reports no provider usage. Identifiers derive from a SHA-256 of the canonical request, and `created` is 0. No clock, randomness, eval, filesystem access or tool execution is involved.
+
+Successful payloads pass through the same `normalize_response` shape validation used for live responses, and through the shared post-check. Synthetic streaming is not part of M07.1: `stream: true` returns 400 `unsupported_capability`.
+
+### Reserved `mock-` namespace
+
+Public aliases starting with `mock-` belong only to the synthetic scenarios. Matching ignores case (`MOCK-Text` is reserved too), while all other aliases are still matched exactly. The rule lives in `domain/contracts.py` (`is_reserved_mock_alias`). It is enforced fail closed:
+
+| Layer | Behaviour |
+| --- | --- |
+| Registry load | Any physical `public_model_alias` (enabled or not) or virtual alias in the namespace refuses the whole configuration with the sanitized `ConfigError("Public alias uses the reserved mock- namespace")`. The alias is never renamed or echoed. |
+| Legacy startup | `ZEROCOST_PUBLIC_MODEL` in the namespace is refused by `build_service` in every mode (`ExecutionModeConfigurationError`). |
+| LIVE request | A request for a reserved alias returns 404 `model_not_found` before routing, credentials, quotas or dispatch. |
+| Dispatch boundaries | `require_live_dispatch` refuses a reserved alias (`dispatch_denied`) in `complete`, `_registry_complete` (requested and resolved alias) and `_execute` (requested and routed alias). This holds even if startup validation was bypassed. |
+| LIVE `/v1/models` | A reserved legacy alias is never listed. |
+| MOCK | Only the fixed catalog is served; any other `mock-` alias returns 404. |
+
+Aliases that merely contain `mock` (`smoke-mock`, `mockery`, `mock_text`) are unaffected.
+
+### Response marking
+
+In MOCK mode, every HTTP response carries `X-ZeroCost-Synthetic: mock`. Completions also carry `"system_fingerprint": "zerocost-mock-v1"`, which is a standard OpenAI field.
+
+There are no other non-standard body fields, so the OpenAI SDK and LangChain parse mock responses unchanged. LIVE responses carry neither marker.
+
+### Not implemented in M07.1
+
+RECORD, REPLAY, exact or semantic cache, persistent request or response storage, encryption, and synthetic streaming. The storage decisions recorded in the [roadmap](ROADMAP.md#m07---cache-record-replay--mock) apply to M07.2 and later.

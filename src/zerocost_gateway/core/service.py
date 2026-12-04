@@ -22,8 +22,10 @@ from zerocost_gateway.domain.contracts import (
     ModelDescriptor,
     NamedToolChoice,
     RoutingTarget,
+    is_reserved_mock_alias,
 )
 from zerocost_gateway.domain.errors import (
+    ExecutionModeUnavailableError,
     GatewayError,
     InvalidRequestError,
     InvalidReservationError,
@@ -53,6 +55,11 @@ from zerocost_gateway.security.dispatch import (
     request_fingerprint,
 )
 from zerocost_gateway.security.guard import enforce, enforce_registry
+from zerocost_gateway.security.modes import (
+    UNAVAILABLE_MODES,
+    require_live_dispatch,
+    validate_mode_configuration,
+)
 from zerocost_gateway.settings import Settings
 
 logger = logging.getLogger("zerocost_gateway.requests")
@@ -98,6 +105,13 @@ class CompletionService:
         )
 
     def available_models(self, *, owner_attested_local: bool = False) -> list[str]:
+        if self.settings.execution_mode in UNAVAILABLE_MODES:
+            raise ExecutionModeUnavailableError()
+        if self.settings.execution_mode == "mock":
+            from zerocost_gateway.core.mock import MockEngine
+
+            # Offline catalog only: no live alias, registry check or credential lookup.
+            return MockEngine.aliases()
         if self.registry is not None:
             available = []
             for alias in self.registry.list_public_models():
@@ -152,7 +166,7 @@ class CompletionService:
                     except GatewayError:
                         continue
             return available
-        if not self.model.public_model_id:
+        if not self.model.public_model_id or is_reserved_mock_alias(self.model.public_model_id):
             return []
         try:
             request = CompletionRequest(
@@ -190,10 +204,18 @@ class CompletionService:
         request_id, started = uuid.uuid4().hex, time.monotonic()
         outcome = "success"
         try:
+            if self.settings.execution_mode in UNAVAILABLE_MODES:
+                raise ExecutionModeUnavailableError()
             try:
                 request = CompletionRequest.model_validate(request.model_dump(exclude_unset=True))
             except (ValidationError, AttributeError, TypeError, ValueError):
                 raise InvalidRequestError() from None
+            if self.settings.execution_mode == "mock":
+                return self._mock_complete(request)
+            if is_reserved_mock_alias(request.model):
+                # Synthetic-only namespace: unknown to LIVE, never routed or dispatched.
+                raise ModelNotFoundError()
+            require_live_dispatch(self.settings, request.model)
             if self.registry is not None:
                 if any(v.id == request.model for v in self.registry.config.virtual_models):
                     result, selected = await self._virtual_complete(
@@ -272,8 +294,10 @@ class CompletionService:
     ):
         from zerocost_gateway.providers.factory import create_provider
 
+        require_live_dispatch(self.settings, request.model)
         registry = self.registry
         target = registry.resolve_public_model(request.model)
+        require_live_dispatch(self.settings, target.public_model_alias)
         if attempt is None:
             attempt = ExecutionAttempt(uuid.uuid4().hex, request_id, target.id)
         elif not (
@@ -493,6 +517,9 @@ class CompletionService:
         attempt=None,
         deadline_at=None,
     ):
+        # The routed public alias: RoutingTarget.model_id (legacy) or the registry route.
+        require_live_dispatch(self.settings, request.model)
+        require_live_dispatch(self.settings, (route or target).model_id)
         manager = await asyncio.to_thread(self._get_quota_manager)
         scopes, verified = target_scopes(self.registry, target, self.settings)
         enforce_adapter(
@@ -734,6 +761,17 @@ class CompletionService:
             binding=binding,
         )
         # Validate completed tool calls only after actual usage has been reconciled.
+        self._post_check(request, result, target)
+        from zerocost_gateway.providers.gemini_native import GeminiNativeProvider
+
+        if isinstance(provider, GeminiNativeProvider):
+            if request_fingerprint(request) != request_digest:
+                raise InvalidReservationError()
+            provider.commit(request)
+        return result
+
+    def _post_check(self, request, result, target):
+        """Request-bound checks on a completed result; shared by live and the offline mock."""
         if result.tool_calls:
             names = {tool.function.name for tool in request.tools or []}
             if (
@@ -780,13 +818,28 @@ class CompletionService:
                     Draft202012Validator(schema).validate(value)
             except (TypeError, ValueError, RecursionError, JSONSchemaValidationError):
                 raise ProviderResponseError("post_check_json_output") from None
-        from zerocost_gateway.providers.gemini_native import GeminiNativeProvider
 
-        if isinstance(provider, GeminiNativeProvider):
-            if request_fingerprint(request) != request_digest:
-                raise InvalidReservationError()
-            provider.commit(request)
-        return result
+    def _mock_complete(self, request):
+        from zerocost_gateway.core.mock import MOCK_SCENARIOS, SYNTHETIC_FINGERPRINT, MockEngine
+
+        if request.model not in MOCK_SCENARIOS:
+            if self._is_live_alias(request.model):
+                # A configured live alias is never served, and never dispatched, offline.
+                raise ZeroCostPolicyError("dispatch_denied")
+            raise ModelNotFoundError()
+        result = MockEngine(self.settings).complete(request)
+        self._post_check(request, result, None)
+        response = self._response(request.model, result)
+        response["system_fingerprint"] = SYNTHETIC_FINGERPRINT
+        return response
+
+    def _is_live_alias(self, alias):
+        if self.registry is not None and (
+            alias in self.registry.list_public_models()
+            or any(v.id == alias for v in self.registry.config.virtual_models)
+        ):
+            return True
+        return bool(self.model.public_model_id) and alias == self.model.public_model_id
 
     @staticmethod
     def _response(alias, result):
@@ -819,6 +872,10 @@ class CompletionService:
 
 
 def build_service(settings: Settings) -> CompletionService:
+    validate_mode_configuration(settings)
+    if settings.execution_mode != "live":
+        # Offline modes load no registry, quota database, provider adapter or credential.
+        return CompletionService(settings, None)
     from zerocost_gateway.providers.litellm_adapter import LiteLLMProvider
 
     if settings.registry_file:

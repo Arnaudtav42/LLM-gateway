@@ -1,6 +1,6 @@
 # Security model
 
-Per-milestone sections below describe the implemented controls (M01–M06). Cache, record/replay, mock and observability controls (M07–M08) remain future requirements. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); all other provider and agent paths are verified offline only, and deferred capabilities stay disabled or unadvertised. Do not expose the service to untrusted networks without appropriate external controls.
+Per-milestone sections below describe the implemented controls (M01–M06, and M07.1 execution modes with the offline mock). Cache, record/replay and observability controls (M07.2–M08) remain future requirements. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); all other provider and agent paths are verified offline only, and deferred capabilities stay disabled or unadvertised. Do not expose the service to untrusted networks without appropriate external controls.
 
 ## Threats and controls
 
@@ -53,3 +53,17 @@ Gemini native continuation keeps sensitive assistant parts, which may contain th
 ## M06-V shared gateway key trust boundary
 
 The gateway has one Bearer key; every client using it is one principal. Gemini continuation entries are additionally bound to the exact target and the complete canonical conversation, and gateway-issued `gmc_` tool-call IDs are random, so a client cannot retrieve another conversation's metadata without already holding that full transcript (tested with concurrent clients sharing a key). This is not authentication between clients. A client that obtains another client's transcript can continue it; Gemini then receives the original hidden parts, which are never returned to clients. Text-only turns carry no random ID, so identical transcripts from different clients share an entry, and if their hidden parts differ the later save is rejected after the provider call and local reconciliation. Store capacity and quotas are shared, so one client can exhaust them for others; denial then occurs before any provider call. Treat all clients of one gateway as a single trust domain. Per-application authentication and multi-tenant isolation are deferred beyond v0.1.0 (owner decision, 2026-12-03). See the [M06-V report](milestones/M06_VALIDATION_REPORT.md#7-continuation-isolation-findings).
+
+## M07.1 execution modes and offline mock
+
+The execution mode is trusted operator configuration; requests cannot choose it. MOCK, the default, is fully synthetic. It never builds a provider adapter or HTTP client, never resolves a credential, and never opens the quota database. It records no cooldown or routing statistic and depends on no evidence freshness.
+
+Gateway authentication, the body size limit, request validation and the shared request limits still apply. Live aliases are refused with `dispatch_denied`, and unknown aliases with 404. REPLAY and RECORD refuse every request with 501 and never fall back.
+
+Offline modes refuse, at startup, any configuration that would otherwise suggest live behaviour: live inference enabled, paid fallback enabled, or a registry or quota policy file. `require_live_dispatch` guards each live entry point independently of the evidence guard.
+
+Mock responses never echo prompts or tool results; they carry `X-ZeroCost-Synthetic: mock` and `system_fingerprint: zerocost-mock-v1`. They report `usage: null`, so they cannot be mistaken for provider consumption.
+
+The alias prefix `mock-` (any case) is reserved for synthetic scenarios. Live registries and the legacy alias may not use it; the configuration is refused with a sanitized error and never renamed. A reserved alias never reaches a live provider, because the request path and every dispatch boundary refuse it.
+
+Tests detect network access in two ways: the suite blocks sockets, and a fresh-interpreter test uses an audit hook. The Docker validation runs the default MOCK image with `--network none`. M07.1 stores no prompt or response; recording, replay and cache storage controls come later (see [ARCHITECTURE](ARCHITECTURE.md#m071-execution-modes-and-deterministic-mock)).

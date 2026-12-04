@@ -35,3 +35,34 @@ M06.1 adds `tests/integration/test_gemini_continuation.py` and `tests/unit/test_
 ## M06-V operational validation
 
 `sh scripts/validate_docker.sh` is the project-owned Docker check. It builds the production image, runs two `--network none`, read-only, capability-dropped containers on a fresh uniquely named volume with synthetic credentials, verifies UID 10001, health, version, 401 denial and blocked egress, drives one bound reservation through the real completion service with the injected fake provider, then replaces the container and verifies persistence and enforcement of the persisted usage. It removes only the resources it created, including after interruption. M06-V adds tests for concurrent clients sharing one gateway key, concurrent store lookups, and a test that keeps `config/live-validation.example.yaml` fail-closed as shipped while proving the documented routing-smoke snippet behaves as described. M06-V also adds `tests/integration/test_groq_reasoning_truncation.py` (a GPT-OSS response truncated during reasoning is returned and committed; per-failure `inflight`/cooldown triage signals) and sanitized smoke-client diagnostics tests. `tests/integration/test_groq_reasoning_suppression.py` covers the gateway-fixed Groq `include_reasoning: false` control (exact models, outbound bodies, client refusal, tools and continuation, JSON, streaming, other providers untouched). `tests/integration/test_quota_incremental_providers.py` enables providers one at a time on one SQLite database and proves existing accounting is unchanged while changes to used limits still fail atomically. `tests/integration/test_openrouter_tool_diagnostics.py` covers OpenRouter tool-call response variants, per-failure accounting and the sanitized `provider_response_rejected` diagnostics line; `tests/unit/test_example_budgets.py` covers the bounded example output budgets. `tests/integration/test_openrouter_reasoning_exclusion.py` covers the opt-in per-model OpenRouter `reasoning: {exclude: true}` policy, its binding in `enforce_adapter`, and that reasoning returned next to tool calls is still refused. `tests/integration/test_gemini_stream_diagnostics.py` covers Gemini stream terminal sequences (usage on the finish chunk or in a separate final chunk), exact SDK accounting, the no-usage `UNKNOWN` case, malformed, truncated and interrupted streams, and the sanitized `provider_stream_failed` diagnostics line. `tests/integration/test_gemini_stream_metadata.py` covers the Gemini text-stream `extra_content.google.thought_signature` normalization (accepted placements, refused structures, size and depth bounds, other providers, tool-call interaction, ordering, interruption and no leakage). `tests/integration/test_gemini_stream_usage.py` covers the gateway-requested Gemini stream usage: the exact outbound body, usage delivered to the client only when it asks, exact accounting, absent usage staying `UNKNOWN`, invalid usage still rejected, and unchanged Groq and OpenRouter bodies. `tests/integration/test_virtual_client_compat.py` covers the virtual-alias response contract (the selected physical public alias is returned) and the example clients' `--allow-resolved` validation: strict physical matching, the explicit allowlist, refusal of provider IDs, and the virtual agent pinned to the validated physical alias. It also covers the same contract for `examples/langchain_tool_agent.py` (M06.2). `tests/integration/test_quota_evidence_renewal.py` covers schema v4 renewable quota evidence: renewal without accounting changes, frozen enforcement identity, refusal of regressed or unverified evidence, the v3→v4 migration (preservation, idempotence, atomic rollback, concurrency, fail-closed legacy mismatch) and service-level dispatch gating. `tests/integration/test_unknown_lifecycle.py` audits the `UNKNOWN` reservation lifecycle: windows, restart, bounded retention by pruning, and the documented manual marker clear.
+
+## M07.1 execution modes and offline mock
+
+### Tests
+
+- **`tests/integration/test_execution_modes_m07.py`:**
+  - The default mode and offline startup, and the refusal of contradictory configurations.
+  - Every scenario served over HTTP with the synthetic marking, sanitized errors, and mandatory gateway authentication.
+  - Unknown and live aliases, and the impossibility of selecting the mode or scenario from headers, body fields or prompts. Streaming refusal and the body limit.
+  - MOCK inside a fully live-capable legacy or registry service: no provider call, credential, quota database or routing statistic.
+  - Dispatch-boundary guards, the REPLAY and RECORD refusals without fallback, and LIVE being unchanged.
+  - A fresh-interpreter run of the module-level app with a socket and DNS audit hook: no LiteLLM import and no files written.
+  - `examples/mock_offline.py` with the OpenAI SDK and LangChain, including refusal of a gateway that is not in mock mode.
+- **`tests/unit/test_mock_engine.py`:** determinism (no clock, no randomness), every scenario, budgets, the two-turn tool flow, the structured-output schema subset and its refusals, the shared request limits, and error scenarios without sleeping.
+- **`tests/integration/test_mock_namespace_m07.py`** (owner review): the reserved `mock-` namespace. It covers:
+  - reserved physical, virtual and legacy live aliases, in any case and whether enabled or disabled, with sanitized errors and no renaming;
+  - unknown `mock-` aliases in LIVE and MOCK;
+  - the dispatch-boundary refusals even when startup is bypassed, with zero upstream calls and no ledger rows;
+  - valid synthetic aliases still served;
+  - unaffected live aliases (`smoke-mock`, `mockery` and similar) and existing physical and virtual routing.
+- **Modified assertion:** in `tests/unit/test_gateway.py::test_guard_rejections_do_not_call_provider`, the `replay` and `record` cases moved to `test_unavailable_modes_never_call_provider`, which expects the explicit `ExecutionModeUnavailableError` instead of `ZeroCostPolicyError`.
+
+### Docker validation
+
+`scripts/validate_docker.sh` step 6/8 drives the default MOCK image over HTTP inside the `--network none` container:
+
+- the catalog, deterministic text, the two-turn tool flow and JSON;
+- 429, 503, 504, 502 and 404 responses;
+- 400 for streaming and 401 without a key;
+- the synthetic header;
+- no quota database created.

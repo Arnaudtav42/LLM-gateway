@@ -42,6 +42,17 @@ class ZeroCostPolicyError(GatewayError):
         self.reason = reason if reason in allowed else "dispatch_denied"
 
 
+class ExecutionModeUnavailableError(GatewayError):
+    """REPLAY and RECORD are reserved until M07.3; they never fall back to MOCK or LIVE."""
+
+    status, code, message = (
+        501,
+        "execution_mode_unavailable",
+        "The configured execution mode is not available in this release.",
+    )
+    error_type = "server_error"
+
+
 class ProviderAuthenticationError(GatewayError):
     status, code, message = 502, "provider_authentication", "Provider authentication failed."
     error_type = "provider_error"

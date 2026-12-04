@@ -79,12 +79,20 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 
 ## M07 - Cache, Record, Replay & Mock
 
-- **Status:** TODO
+- **Status:** IN_PROGRESS
 - **Objective:** Enable deterministic offline workflows.
 - **Scope:** Exact cache, opt-in recording, offline replay and mock.
 - **Dependencies:** M06
 - **Deliverables:** Execution mode implementations and privacy controls.
 - **Acceptance criteria:** Offline modes never access network or silently go live; missing replay errors.
+- **Release scope (architectural decision, 2026-12-04):** MOCK, fully offline; REPLAY, from trusted recordings only; RECORD, an authorized LIVE request with controlled persistence; LIVE, unchanged from M06. An exact cache is a later opt-in. Deferred: semantic cache, stream replay, and recording or caching of tool calls.
+- **Storage decisions for later sub-milestones (recorded, not implemented):** a dedicated SQLite database separate from quota accounting; authenticated encryption with explicit key management; no plaintext prompt persistence; no Gemini thought-signature persistence; identities bound to the gateway principal, with no cross-principal sharing; cache TTL 1 hour; recording retention 7 days; storage budget 100 MiB; persistent recording disabled by default.
+- **M07.1 (Execution Modes & Deterministic Mock): VALIDATED (owner decision, 2026-12-04; owner-operated offline OpenAI SDK and LangChain smoke tests passed).** MOCK is the default and fully synthetic, with eight fixed scenario aliases. REPLAY and RECORD refuse every request with `execution_mode_unavailable`. LIVE is unchanged. Contradictory offline configurations are refused at startup. Offline tests and the Docker validation (network disabled) pass. See [M07_1_VALIDATION_REPORT](milestones/M07_1_VALIDATION_REPORT.md).
+- **Sub-milestone order (approved by the owner, 2026-12-04):** M07.1 Execution Modes & Deterministic Mock; M07.2 Protected Storage; M07.3 Record & Replay; M07.4 Exact Cache. M07.2–M07.4 are planned and not started; each needs explicit owner authorization.
+- **Accepted M07.1 behaviours (owner review, 2026-12-04):**
+  - Offline modes strictly refuse stale live environment settings at startup.
+  - MOCK runs through the separate `uvicorn zerocost_gateway.main:app` launcher.
+  - The public alias prefix `mock-` is reserved for synthetic scenarios.
 
 ## M08 - Observability & Reliability
 

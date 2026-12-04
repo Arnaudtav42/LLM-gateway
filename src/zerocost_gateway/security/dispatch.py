@@ -56,7 +56,8 @@ def binding_for(settings, registry, target, scopes, logical_request_id, attempt_
     )
 
 
-def enforce_capabilities(settings, registry, target, request, estimator):
+def enforce_request_limits(settings, request):
+    """Mode-independent request bounds, shared by live dispatch and the offline mock."""
     try:
         for tool in request.tools or []:
             validate_schema(
@@ -70,6 +71,27 @@ def enforce_capabilities(settings, registry, target, request, estimator):
             )
     except (ValueError, TypeError, RecursionError):
         raise UnsupportedCapabilityError() from None
+    if request.uses_tools() and (
+        len(request.tools or []) > settings.max_tools
+        or any(
+            len(t.model_dump_json().encode()) > settings.max_tool_definition_bytes
+            for t in request.tools or []
+        )
+        or any(
+            len(m.tool_calls or []) > settings.max_tool_calls
+            or (m.role == "tool" and len(m.content.encode()) > settings.max_tool_result_bytes)
+            or any(
+                len(c.function.arguments.encode()) > settings.max_tool_arguments_bytes
+                for c in m.tool_calls or []
+            )
+            for m in request.messages
+        )
+    ):
+        raise UnsupportedCapabilityError()
+
+
+def enforce_capabilities(settings, registry, target, request, estimator):
+    enforce_request_limits(settings, request)
     supplied = set(request.model_fields_set) & {"temperature", "top_p", "stop", "max_tokens"}
     supplied.add("max_tokens")
     if registry is None:
@@ -84,23 +106,6 @@ def enforce_capabilities(settings, registry, target, request, estimator):
             call.id.startswith("gmc_")
             for message in request.messages
             for call in message.tool_calls or []
-        ):
-            raise UnsupportedCapabilityError()
-        if (
-            len(request.tools or []) > settings.max_tools
-            or any(
-                len(t.model_dump_json().encode()) > settings.max_tool_definition_bytes
-                for t in request.tools or []
-            )
-            or any(
-                len(m.tool_calls or []) > settings.max_tool_calls
-                or (m.role == "tool" and len(m.content.encode()) > settings.max_tool_result_bytes)
-                or any(
-                    len(c.function.arguments.encode()) > settings.max_tool_arguments_bytes
-                    for c in m.tool_calls or []
-                )
-                for m in request.messages
-            )
         ):
             raise UnsupportedCapabilityError()
         if (

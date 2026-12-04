@@ -61,6 +61,29 @@ class RequestSizeLimit:
         return await self.app(scope, replay, send)
 
 
+class SyntheticMarker:
+    """MOCK mode only: mark every response as synthetic with a documented gateway header.
+
+    A header (plus ``system_fingerprint`` on completions) keeps OpenAI-compatible SDKs
+    working; no non-standard body field is added.
+    """
+
+    def __init__(self, app, name: str, value: str):
+        self.app = app
+        self.header = (name.lower().encode("latin-1"), value.encode("latin-1"))
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def marked(message):
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [*message.get("headers", []), self.header]}
+            await send(message)
+
+        return await self.app(scope, receive, marked)
+
+
 def is_loopback_request(request: Request) -> bool:
     """Accept only direct local connections; never trust forwarded addresses."""
     if any(
@@ -91,6 +114,10 @@ def create_app(
     app.state.settings = settings
     app.state.service = service or build_service(settings)
     app.add_middleware(RequestSizeLimit, limit=settings.max_request_bytes)
+    if settings.execution_mode == "mock":
+        from zerocost_gateway.core.mock import SYNTHETIC_HEADER, SYNTHETIC_HEADER_VALUE
+
+        app.add_middleware(SyntheticMarker, name=SYNTHETIC_HEADER, value=SYNTHETIC_HEADER_VALUE)
 
     async def authenticate(authorization: str | None = Header(default=None)):
         expected = settings.gateway_api_key.get_secret_value() if settings.gateway_api_key else ""

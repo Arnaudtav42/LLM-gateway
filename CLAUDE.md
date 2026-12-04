@@ -4,7 +4,8 @@
 
 ## Start of every session
 
-1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M06_VALIDATION_REPORT.md`).
+1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M07_1_VALIDATION_REPORT.md`; M06 history is in `M06_VALIDATION_REPORT.md`).
+   Current milestone: M07 (IN_PROGRESS). M07.1 is VALIDATED (2026-12-04); the approved order is M07.1 → M07.2 Protected Storage → M07.3 Record & Replay → M07.4 Exact Cache. Each sub-milestone needs explicit owner authorization.
 2. Inspect the repository: `git status --short`, `git log` (the repository may still have no commits, so untracked files are real project code).
 3. Work only on the milestone the owner has explicitly authorized. Stop after it, report, and wait. Never start the next milestone and never mark a milestone VALIDATED: only the owner does.
 

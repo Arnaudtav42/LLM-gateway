@@ -3,6 +3,8 @@
 The driver pipes this file into ``python -`` inside a container started with
 ``--network none``. It uses only a synthetic in-memory registry, a synthetic
 credential string and the injected FakeProvider, so no provider can be reached.
+The ``mock`` command (M07.1) drives the image's default MOCK mode over HTTP with only
+the synthetic gateway key.
 """
 
 import asyncio
@@ -36,6 +38,99 @@ def http(path, token=None):
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
         return error.code, None
+
+
+def post(path, token, payload):
+    request = urllib.request.Request(
+        BASE + path,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    if token is not None:
+        request.add_header("Authorization", f"Bearer {token}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=3) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, error.read()
+
+
+MOCK_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "lookup_weather",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def mock(gateway_key):
+    """M07.1: the default image serves deterministic synthetic responses offline."""
+
+    def message(alias, **extra):
+        return {"model": alias, "messages": [{"role": "user", "content": "x"}], **extra}
+
+    def call(payload, token=gateway_key):
+        status, headers, raw = post("/v1/chat/completions", token, payload)
+        if headers.get("X-ZeroCost-Synthetic") != "mock":
+            fail("mock response is not marked synthetic")
+        return status, headers, json.loads(raw)
+
+    request = urllib.request.Request(BASE + "/v1/models")
+    request.add_header("Authorization", f"Bearer {gateway_key}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=3) as response:
+        models = [m["id"] for m in json.loads(response.read())["data"]]
+        if response.headers.get("X-ZeroCost-Synthetic") != "mock" or "mock-text" not in models:
+            fail("default image is not serving the mock catalog")
+    first, second = call(message("mock-text")), call(message("mock-text"))
+    if first[0] != 200 or first[2] != second[2] or first[2]["usage"] is not None:
+        fail("mock-text is not a deterministic synthetic 200")
+    if first[2].get("system_fingerprint") != "zerocost-mock-v1":
+        fail("mock completion lacks the synthetic fingerprint")
+    status, _, agent = call(message("mock-agent", tools=[MOCK_TOOL], tool_choice="required"))
+    tool_call = agent["choices"][0]["message"]["tool_calls"][0]
+    history = [
+        {"role": "user", "content": "x"},
+        agent["choices"][0]["message"],
+        {"role": "tool", "tool_call_id": tool_call["id"], "content": "sunny"},
+    ]
+    final = call({"model": "mock-agent", "messages": history, "tools": [MOCK_TOOL]})
+    if status != 200 or final[0] != 200 or final[2]["choices"][0]["finish_reason"] != "stop":
+        fail("mock-agent two-turn flow")
+    status, _, data = call(message("mock-json", response_format={"type": "json_object"}))
+    if status != 200 or json.loads(data["choices"][0]["message"]["content"]) != {
+        "result": "synthetic"
+    }:
+        fail("mock-json")
+    expected = {
+        "mock-rate-limit": 429,
+        "mock-unavailable": 503,
+        "mock-timeout": 504,
+        "mock-invalid": 502,
+        "unknown-live-alias": 404,
+    }
+    for alias, code in expected.items():
+        status, headers, data = call(message(alias))
+        if status != code or set(data) != {"error"}:
+            fail(f"{alias} did not return a sanitized {code}")
+        if alias == "mock-rate-limit" and headers.get("Retry-After") != "1":
+            fail("mock rate limit lacks Retry-After")
+    if call(message("mock-text", stream=True))[0] != 400:
+        fail("synthetic streaming was not rejected")
+    if call(message("mock-text"), token=None)[0] != 401:
+        fail("mock mode served an unauthenticated client")
+    if os.path.exists(DATABASE):
+        fail("mock mode created the quota database")
+    print("mock: catalog, deterministic text, two-turn tools, json, 429/503/504/502/404, ", end="")
+    print("stream=400, auth=401, synthetic header, no quota database, network none")
 
 
 def runtime(gateway_key):
@@ -294,9 +389,11 @@ if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command == "runtime" and len(sys.argv) == 3:
         runtime(sys.argv[2])
+    elif command == "mock" and len(sys.argv) == 3:
+        mock(sys.argv[2])
     elif command == "reserve":
         reserve()
     elif command == "verify" and len(sys.argv) == 3:
         verify(sys.argv[2])
     else:
-        fail("usage: runtime <gateway-key> | reserve | verify <reservation-id>")
+        fail("usage: runtime <gateway-key> | mock <gateway-key> | reserve | verify <id>")

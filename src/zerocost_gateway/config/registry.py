@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 
+from zerocost_gateway.domain.contracts import is_reserved_mock_alias
 from zerocost_gateway.domain.errors import ModelNotFoundError
 from zerocost_gateway.quotas.models import QuotaLimit
 
@@ -290,6 +291,12 @@ class Registry:
         self._aliases = MappingProxyType(aliases)
         if set(aliases) & {item.id for item in config.virtual_models}:
             raise ConfigError("Virtual alias collides with physical alias")
+        if any(
+            is_reserved_mock_alias(alias)
+            for alias in (*aliases, *(item.id for item in config.virtual_models))
+        ):
+            # Never renamed: the configuration is refused as a whole.
+            raise ConfigError("Public alias uses the reserved mock- namespace")
         self._validate()
 
     def _get(self, category, identifier):
