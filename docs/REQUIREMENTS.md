@@ -1,6 +1,6 @@
 # Requirements and traceability
 
-M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07.1 implements the execution-mode policy and the deterministic offline mock part of FR-008; the rest of M07 and M08–M09 are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
+M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07.1 implements the execution-mode policy and the deterministic offline mock part of FR-008; M07.2 the protected storage; M07.3 the opt-in record and offline replay parts of FR-008 with SEC-004 and SEC-005 recording controls; the exact cache (M07.4) and M08–M09 are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
 
 | ID | Requirement | Milestone |
 | --- | --- | --- |
@@ -84,4 +84,12 @@ M00–M06 requirements are implemented and offline tested (see the traceability 
 - **SEC-M07-06:** Entries are bound to a principal derived from the authenticated gateway identity. Cross-principal reads and deletes are indistinguishable from missing entries.
 - **SEC-M07-07:** Entry size, logical budget, TTL and retention are enforced transactionally. Unexpired entries are never evicted, and quota data is never touched.
 - **SEC-M07-08:** Owner-only, symlink-free, dedicated database files under trusted parent directories. Quota-database collisions, foreign databases, unsupported schemas and databases substituted while open are refused without reset.
-- **SEC-004 and SEC-005:** the storage foundations exist. The recording opt-in and the integration with requests remain M07.3 and M07.4.
+- **SEC-004 and SEC-005:** the storage foundations exist. The recording opt-in and request integration are M07.3 (below); the exact cache is M07.4.
+
+## M07.3 implementation traceability (record and replay)
+
+- **FR-M07-03:** RECORD runs the unchanged live pipeline and persists only eligible, validated, `COMMITTED` non-streaming text or JSON completions (`test_record_replay_m07.py`, `examples/record_replay_offline.py`).
+- **FR-M07-04:** REPLAY serves exact, unexpired recordings of the caller's principal for operator-authorized aliases, fully offline, with `usage: null` and `X-ZeroCost-Synthetic: replay` (`test_record_replay_m07.py`, `scripts/validate_docker.sh` step 8/10).
+- **SEC-004:** recording is disabled by default and needs explicit operator consent (`ZEROCOST_RECORDING_CONSENT`), live authorization and protected storage; LIVE never records.
+- **SEC-005:** recordings are principal-bound, keyed and encrypted; tools, streaming, truncated, failed and `UNKNOWN` results are never recorded; replay never reaches a provider, credential or quota; misses and errors never fall back.
+- **SEC-M07-09:** request identity is a versioned, keyed fingerprint of a canonical document covering every response-affecting field; unclassified request fields make recording fail closed; prompts and canonical bytes are never persisted.

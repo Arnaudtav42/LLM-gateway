@@ -289,3 +289,6 @@ class CompletionResult:
     usage: TokenUsage | None
     cooldown_seconds: int | None = None
     tool_calls: tuple[ToolCall, ...] = ()
+    # Final quota state reported by the reservation ledger (``COMMITTED`` or ``UNKNOWN``);
+    # set by the service after reconciliation, never by a provider adapter.
+    accounting: str | None = None

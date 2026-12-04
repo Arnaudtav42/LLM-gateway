@@ -743,9 +743,9 @@ class QuotaRepository:
                     if stored_limits != {(item.id, item.scope_id) for item in limits}:
                         raise InvalidReservationError()
                 if row[0] == "COMMITTED" and not unknown:
-                    return
+                    return "COMMITTED"
                 if row[0] == "UNKNOWN" and unknown:
-                    return
+                    return "UNKNOWN"
                 if row[0] not in {"DISPATCHED", "UNKNOWN"}:
                     raise QuotaPersistenceError()
                 token_actual = (
@@ -764,6 +764,7 @@ class QuotaRepository:
                     for x in limits
                 )
                 if unknown or missing:
+                    state = "UNKNOWN"
                     conn.execute(
                         "UPDATE reservations SET state='UNKNOWN',ended=?,inflight=? WHERE id=?",
                         (now.timestamp(), int(inflight), reservation_id),
@@ -783,6 +784,7 @@ class QuotaRepository:
                             "UPDATE entries SET consumed=? WHERE reservation_id=? AND limit_id=?",
                             (value, reservation_id, limit.id),
                         )
+                    state = "COMMITTED"
                     conn.execute(
                         "UPDATE reservations SET state='COMMITTED',ended=?,inflight=0 WHERE id=?",
                         (now.timestamp(), reservation_id),
@@ -801,5 +803,8 @@ class QuotaRepository:
                             (target_id, now.timestamp() + retry_after),
                         )
                 conn.commit()
+                # The state this call committed: callers (M07.3 RECORD) must not infer
+                # COMMITTED accounting from a provider success alone.
+                return state
         except (sqlite3.Error, OSError, TypeError, KeyError):
             raise QuotaPersistenceError() from None

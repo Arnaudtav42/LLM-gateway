@@ -42,17 +42,6 @@ class ZeroCostPolicyError(GatewayError):
         self.reason = reason if reason in allowed else "dispatch_denied"
 
 
-class ExecutionModeUnavailableError(GatewayError):
-    """REPLAY and RECORD are reserved until M07.3; they never fall back to MOCK or LIVE."""
-
-    status, code, message = (
-        501,
-        "execution_mode_unavailable",
-        "The configured execution mode is not available in this release.",
-    )
-    error_type = "server_error"
-
-
 class ProviderAuthenticationError(GatewayError):
     status, code, message = 502, "provider_authentication", "Provider authentication failed."
     error_type = "provider_error"
@@ -228,4 +217,97 @@ class RoutingUnavailableError(GatewayError):
 
 class RoutingBudgetError(GatewayError):
     status, code, message = 504, "routing_budget_exhausted", "Routing execution budget exhausted."
+    error_type = "server_error"
+
+
+# --- M07.3 RECORD and REPLAY ---------------------------------------------------------
+# Stable sanitized errors. None reveals whether another principal holds a recording:
+# every lookup is filtered by the caller's own principal first.
+
+
+class RecordingDisabledError(GatewayError):
+    """RECORD without protected storage or operator consent (normally refused at startup)."""
+
+    status, code, message = 503, "recording_disabled", "Recording is not enabled."
+    error_type = "server_error"
+
+
+class RecordingUnsupportedError(GatewayError):
+    """The request is outside the recordable scope (tools, streaming, ...): not dispatched."""
+
+    status, code, message = (
+        400,
+        "recording_unsupported",
+        "This request cannot be recorded or replayed.",
+    )
+
+
+class RecordingExistsError(GatewayError):
+    """An unexpired recording already exists for this exact request: not dispatched."""
+
+    status, code, message = 409, "recording_exists", "A recording already exists for this request."
+
+
+class RecordingInProgressError(GatewayError):
+    """The same request is being recorded by this gateway process: not dispatched."""
+
+    status, code, message = (
+        409,
+        "recording_in_progress",
+        "The same request is already being recorded.",
+    )
+
+
+class RecordingUnavailableError(GatewayError):
+    """Protected storage failed its pre-dispatch check: nothing was dispatched."""
+
+    status, code, message = 503, "recording_unavailable", "Recording storage is unavailable."
+    error_type = "server_error"
+
+
+class RecordingBudgetExhaustedError(GatewayError):
+    """The storage budget cannot hold another recording: nothing was dispatched."""
+
+    status, code, message = (
+        507,
+        "storage_budget_exhausted",
+        "Protected storage budget exhausted.",
+    )
+    error_type = "server_error"
+
+
+class ReplayNotFoundError(GatewayError):
+    """No recording for this principal and exact request (or another principal's)."""
+
+    status, code, message = 404, "replay_not_found", "No recording matches this request."
+
+
+class ReplayExpiredError(GatewayError):
+    status, code, message = 404, "replay_expired", "The matching recording has expired."
+
+
+class ReplayAliasUnauthorizedError(GatewayError):
+    """The recording's response alias is not authorized for offline replay."""
+
+    status, code, message = (
+        403,
+        "replay_alias_unauthorized",
+        "The recorded response alias is not authorized for replay.",
+    )
+    error_type = "permission_error"
+
+
+class RecordingIntegrityError(GatewayError):
+    """A recording failed authentication, format or response-contract validation."""
+
+    status, code, message = (
+        500,
+        "recording_integrity",
+        "The stored recording failed integrity verification.",
+    )
+    error_type = "server_error"
+
+
+class StorageServiceUnavailableError(GatewayError):
+    status, code, message = 503, "storage_unavailable", "Protected storage is unavailable."
     error_type = "server_error"

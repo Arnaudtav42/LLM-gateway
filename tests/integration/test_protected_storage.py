@@ -20,6 +20,7 @@ from pydantic import SecretStr
 from zerocost_gateway.core.service import build_service
 from zerocost_gateway.main import create_app
 from zerocost_gateway.quotas.repository import QuotaRepository
+from zerocost_gateway.security.modes import ExecutionModeConfigurationError
 from zerocost_gateway.settings import Settings
 from zerocost_gateway.storage import repository as repo_module
 from zerocost_gateway.storage.config import open_protected_store, validate_storage_settings
@@ -839,7 +840,10 @@ def test_database_errors_never_fall_back_to_plaintext(base, clock):
 # --- existing invariants ------------------------------------------------------------
 
 
-def test_mock_replay_record_and_live_are_unchanged_with_storage_enabled(base, monkeypatch):
+def test_mock_is_unchanged_and_never_opens_storage_when_enabled(base, monkeypatch):
+    """M07.3 replaced the former REPLAY/RECORD 501 expectations here: those modes now open
+    the store and are tested in test_record_replay_m07.py. MOCK still never touches it."""
+
     def forbidden(*args, **kwargs):
         raise AssertionError("storage settings reached a live path")
 
@@ -850,12 +854,12 @@ def test_mock_replay_record_and_live_are_unchanged_with_storage_enabled(base, mo
     monkeypatch.setattr("zerocost_gateway.core.service.resolve_secret", forbidden)
     auth = {"Authorization": "Bearer k"}
     body = {"model": "mock-text", "messages": [{"role": "user", "content": "hi"}]}
-    for mode, expected in (("mock", 200), ("replay", 501), ("record", 501)):
-        settings = storage_settings(base, execution_mode=mode, gateway_api_key=SecretStr("k"))
-        with TestClient(create_app(settings)) as client:
-            assert client.post("/v1/chat/completions", headers=auth, json=body).status_code == (
-                expected
-            )
+    settings = storage_settings(base, execution_mode="mock", gateway_api_key=SecretStr("k"))
+    with TestClient(create_app(settings)) as client:
+        assert client.post("/v1/chat/completions", headers=auth, json=body).status_code == 200
+    for mode in ("replay", "record"):  # without their own required settings: refused
+        with pytest.raises(ExecutionModeConfigurationError):
+            create_app(storage_settings(base, execution_mode=mode, gateway_api_key=SecretStr("k")))
     assert not (base / "store").exists() and not (base / "quota.sqlite3").exists()
 
 

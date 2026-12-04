@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 
 from zerocost_gateway.domain.contracts import CompletionRequest, ModelDescriptor, RoutingTarget
 from zerocost_gateway.domain.errors import ZeroCostPolicyError
+from zerocost_gateway.security.modes import is_live_execution
 from zerocost_gateway.settings import Settings
 
 APPROVED_IMPLEMENTED_MODEL = "groq/openai/gpt-oss-20b"
@@ -53,7 +54,7 @@ def _authorize_common(settings, evidence: AuthorizationEvidence, req, *, owner_a
     except ValueError:
         official = False
     if not (
-        settings.execution_mode == "live"
+        is_live_execution(settings)  # LIVE, or RECORD (an authorized live execution)
         and settings.live_inference_enabled
         and not settings.paid_fallback_enabled
     ):

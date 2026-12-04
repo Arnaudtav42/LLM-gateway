@@ -94,7 +94,12 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
   - New runtime dependency: `cryptography`.
   - Targeted security review (2026-12-04): each database is bound to its master key by an HMAC verifier and has its own AES-256-GCM key; the encryption counter is reserved before every encryption; parent directories must be trusted. Key rotation stays deferred.
   - See [M07_2_VALIDATION_REPORT](milestones/M07_2_VALIDATION_REPORT.md).
-- **Sub-milestone order (approved by the owner, 2026-12-04):** M07.1 Execution Modes & Deterministic Mock; M07.2 Protected Storage; M07.3 Record & Replay; M07.4 Exact Cache. M07.3 is authorized (2026-12-04); M07.4 is planned and not started and needs explicit owner authorization.
+- **M07.3 (Secure Record & Offline Replay): VALIDATED (offline integration; owner decision, 2026-12-04). Live RECORD is not validated: no real provider inference was performed.**
+  - RECORD: the unchanged live pipeline plus consented persistence of eligible, validated, `COMMITTED` non-streaming text or JSON completions; storage failures never re-dispatch or change accounting.
+  - REPLAY: exact principal-bound recordings, fully offline, for operator-authorized aliases; `usage: null` and `X-ZeroCost-Synthetic: replay`.
+  - Offline verified only (synthetic data, mocked upstream); owner-operated offline smoke passed. No live recording was performed.
+  - See [M07_3_VALIDATION_REPORT](milestones/M07_3_VALIDATION_REPORT.md).
+- **Sub-milestone order (approved by the owner, 2026-12-04):** M07.1 Execution Modes & Deterministic Mock; M07.2 Protected Storage; M07.3 Record & Replay; M07.4 Exact Cache. M07.3 is VALIDATED (offline integration); M07.4 is authorized (2026-12-04) and in progress.
 - **Accepted M07.1 behaviours (owner review, 2026-12-04):**
   - Offline modes strictly refuse stale live environment settings at startup.
   - MOCK runs through the separate `uvicorn zerocost_gateway.main:app` launcher.

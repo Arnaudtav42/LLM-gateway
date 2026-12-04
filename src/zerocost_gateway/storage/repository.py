@@ -352,6 +352,36 @@ class ProtectedStore:
             raise StorageFormatError("payload_version")
         return alias, StoredCompletion.from_bytes(plaintext)
 
+    def exists(self, principal: Principal, category: str, fingerprint: Fingerprint) -> bool:
+        """Whether this principal has a live (unexpired) entry; reads no ciphertext.
+
+        Runs a full transaction, so it also re-verifies the key binding and the files.
+        """
+        self._check_request(principal, category, fingerprint)
+        now = self.clock()
+        return self._transaction(
+            lambda conn: (
+                conn.execute(
+                    "SELECT 1 FROM entries WHERE principal=? AND category=? AND fingerprint=?"
+                    " AND expires > ?",
+                    (principal.digest, category, fingerprint.digest, now),
+                ).fetchone()
+                is not None
+            ),
+            write=False,
+        )
+
+    def available_bytes(self) -> int:
+        """Logical budget left once expired entries are pruned (as ``put`` would)."""
+        now = self.clock()
+        used = self._transaction(
+            lambda conn: conn.execute(
+                "SELECT coalesce(sum(size), 0) FROM entries WHERE expires > ?", (now,)
+            ).fetchone()[0],
+            write=False,
+        )
+        return max(self.budget_bytes - used, 0)
+
     def delete(self, principal: Principal, category: str, fingerprint: Fingerprint) -> None:
         self._check_request(principal, category, fingerprint)
 

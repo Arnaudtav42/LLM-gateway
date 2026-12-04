@@ -1,8 +1,12 @@
 """M07.1: execution-mode isolation, offline authorization and the offline example.
 
 MOCK must never reach the live path: no provider adapter, HTTP client, DNS, credential
-lookup, quota reservation, cooldown or routing statistic. REPLAY and RECORD must refuse
-explicitly. LIVE must keep the M06 behaviour. Synthetic keys and data only.
+lookup, quota reservation, cooldown or routing statistic. LIVE must keep the M06
+behaviour. Synthetic keys and data only.
+
+M07.3 changed the M07.1 REPLAY and RECORD expectations (formerly a 501 for every
+request): REPLAY is now an offline mode and RECORD an authorized live mode. Their tests
+are in ``test_record_replay_m07.py``; this file keeps the MOCK and LIVE guarantees.
 """
 
 import json
@@ -21,7 +25,7 @@ from pydantic import SecretStr
 from zerocost_gateway.core.mock import MOCK_SCENARIOS, SYNTHETIC_FINGERPRINT
 from zerocost_gateway.core.service import CompletionService, build_service
 from zerocost_gateway.domain.contracts import CompletionRequest
-from zerocost_gateway.domain.errors import ExecutionModeUnavailableError, ZeroCostPolicyError
+from zerocost_gateway.domain.errors import ZeroCostPolicyError
 from zerocost_gateway.main import create_app
 from zerocost_gateway.providers.fake import FakeProvider
 from zerocost_gateway.security.modes import ExecutionModeConfigurationError
@@ -133,7 +137,9 @@ def test_default_mode_is_mock_and_starts_offline(tmp_path, no_live_path):
     assert not Path(settings.quota_database).exists()
 
 
-@pytest.mark.parametrize("mode", ["mock", "replay", "record"])
+# M07.3: RECORD is a live mode (it requires live inference and may load a registry), so
+# it left this offline-only parametrization; its own refusals are in test_record_replay_m07.
+@pytest.mark.parametrize("mode", ["mock", "replay"])
 @pytest.mark.parametrize(
     "changes",
     [
@@ -150,12 +156,6 @@ def test_contradictory_offline_configuration_is_refused_at_startup(tmp_path, mod
     assert "synthetic" not in str(error.value) and KEY not in str(error.value)
     with pytest.raises(ExecutionModeConfigurationError):
         create_app(settings)
-
-
-@pytest.mark.parametrize("mode", ["replay", "record"])
-def test_unavailable_modes_start_without_live_dependencies(tmp_path, mode, no_live_path):
-    service = build_service(mock_settings(tmp_path, execution_mode=mode))
-    assert service.provider is None and service.registry is None
 
 
 # --- MOCK over HTTP -------------------------------------------------------------------
@@ -319,7 +319,7 @@ async def test_mock_refuses_registry_and_virtual_aliases(verified_settings, regi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["mock", "replay", "record"])
+@pytest.mark.parametrize("mode", ["mock", "replay"])  # M07.3: RECORD may dispatch (live)
 async def test_dispatch_boundaries_refuse_every_offline_mode(verified_settings, mode):
     """Defence in depth: the live entry points refuse even if called directly."""
     settings = verified_settings.model_copy(update={"execution_mode": mode})
@@ -331,41 +331,6 @@ async def test_dispatch_boundaries_refuse_every_offline_mode(verified_settings, 
             request, "r", service.target, fake, lambda: "synthetic", lambda: None
         )
     assert error.value.reason == "dispatch_denied" and fake.calls == 0
-
-
-# --- REPLAY / RECORD ------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("mode", ["replay", "record"])
-def test_replay_and_record_refuse_every_request(tmp_path, mode, no_live_path):
-    settings = mock_settings(tmp_path, execution_mode=mode)
-    with TestClient(create_app(settings)) as client:
-        assert client.get("/v1/models").status_code == 401
-        listed = client.get("/v1/models", headers=AUTH)
-        assert listed.status_code == 501
-        assert listed.json()["error"]["code"] == "execution_mode_unavailable"
-        for payload in (body("mock-text"), body("example-model"), body("x", stream=True)):
-            response = client.post("/v1/chat/completions", headers=AUTH, json=payload)
-            assert response.status_code == 501
-            assert response.json()["error"]["code"] == "execution_mode_unavailable"
-            assert "x-zerocost-synthetic" not in response.headers
-    assert not Path(settings.quota_database).exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["replay", "record"])
-async def test_unavailable_modes_do_not_fall_back_even_when_live_is_configured(
-    verified_settings, mode
-):
-    settings = verified_settings.model_copy(update={"execution_mode": mode})
-    fake, resolved = FakeProvider(), []
-    service = CompletionService(settings, fake, lambda ref: resolved.append(ref))
-    for alias in ("mock-text", "example-model"):
-        with pytest.raises(ExecutionModeUnavailableError):
-            await service.complete(CompletionRequest.model_validate(body(alias)))
-    with pytest.raises(ExecutionModeUnavailableError):
-        service.available_models()
-    assert fake.calls == 0 and resolved == [] and service._quota_manager is None
 
 
 # --- LIVE is unchanged -----------------------------------------------------------------

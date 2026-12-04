@@ -2,7 +2,7 @@
 
 ## Current implementation and target
 
-The modular monolith implements authenticated completions, a provider registry, scoped SQLite quota accounting, bounded routing and per-attempt security enforcement. M06 adds offline-verified agent paths for explicitly configured compatible Groq and OpenRouter models and text streaming for all three adapters. Owner-reported live evidence (M06-V, 2026-12-04) covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); other paths, including Gemini and OpenRouter streaming and OpenRouter tools, remain live-unverified or deferred. M07.1 implements execution-mode selection and the deterministic offline MOCK engine (see [M07.1 execution modes](#m071-execution-modes-and-deterministic-mock)); Cloudflare, cache and record/replay remain planned. Model eligibility, pricing, availability and account limits require current verification before live use. The diagrams and domain descriptions below include target design; milestone updates distinguish implemented behavior.
+The modular monolith implements authenticated completions, a provider registry, scoped SQLite quota accounting, bounded routing and per-attempt security enforcement. M06 adds offline-verified agent paths for explicitly configured compatible Groq and OpenRouter models and text streaming for all three adapters. Owner-reported live evidence (M06-V, 2026-12-04) covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); other paths, including Gemini and OpenRouter streaming and OpenRouter tools, remain live-unverified or deferred. M07.1 implements execution-mode selection and the deterministic offline MOCK engine (see [M07.1 execution modes](#m071-execution-modes-and-deterministic-mock)); M07.2 the protected storage; M07.3 RECORD and offline REPLAY (see [M07.3](#m073-secure-record-and-offline-replay)). Cloudflare and the exact cache remain planned. Model eligibility, pricing, availability and account limits require current verification before live use. The diagrams and domain descriptions below include target design; milestone updates distinguish implemented behavior.
 
 ```mermaid
 flowchart LR
@@ -47,7 +47,7 @@ flowchart TD
   M -->|eligible failure before streaming| H
 ```
 
-Each fallback attempt repeats authorization, quota reservation and Zero Cost Guard checks. Do not retry or switch provider after any streaming response has been partially delivered. MOCK returns deterministic synthetic data and REPLAY returns an existing recording, both with no external network; missing recordings are explicit errors and neither falls back to LIVE. RECORD invokes an authorized live request and stores a response only by explicit opt-in. LIVE invokes an authorized external request. Cache/replay hits must still respect authentication, authorization, privacy, and request matching. M07.1 implements MOCK and the explicit refusal of REPLAY and RECORD; recording, replay storage and cache are unimplemented.
+Each fallback attempt repeats authorization, quota reservation and Zero Cost Guard checks. Do not retry or switch provider after any streaming response has been partially delivered. MOCK returns deterministic synthetic data and REPLAY returns an existing recording, both with no external network; missing recordings are explicit errors and neither falls back to LIVE. RECORD invokes an authorized live request and stores a response only by explicit opt-in. LIVE invokes an authorized external request. Cache/replay hits must still respect authentication, authorization, privacy, and request matching. M07.1 implements MOCK; M07.3 implements RECORD and REPLAY (exact, principal-bound recordings only); the exact cache (M07.4) is unimplemented.
 
 Exhausted quota or unsupported capability returns an explicit error if no eligible target remains. Invalid credentials are excluded and surfaced safely; provider rate limits may trigger another authorized eligible target only after respecting limits. Timeouts and unknown request consumption must be accounted for conservatively, with reservations reconciled according to evidence rather than assuming no usage. Missing replay is an error. Unknown or expired pricing, unverified billing or authorization fails closed. Untrusted provider errors are sanitized; expose stable OpenAI-compatible error shapes where practical, avoid leaking credentials and internal details, and distinguish retryable failures from policy denial. No retry after partial streaming delivery.
 
@@ -126,7 +126,7 @@ An explicitly configured Gemini signature policy selects the fixed native `gener
 | Mode | Implemented behaviour (M07.1) | Never |
 | --- | --- | --- |
 | `mock` (default) | Deterministic synthetic responses for the fixed scenario aliases. `/v1/models` lists only those aliases. A configured live alias returns 403 `zero_cost_policy` (`dispatch_denied`); any other alias returns 404. | Provider adapter, HTTP client, DNS, credential lookup, quota database or reservation, cooldown, routing statistic, evidence check |
-| `replay`, `record` | `/v1/models` and every completion return 501 `execution_mode_unavailable` until M07.3. | Fallback to `mock` or `live`, credential, dispatch, persistence |
+| `replay`, `record` | M07.1 returned 501 `execution_mode_unavailable`. **Superseded by M07.3**; see [M07.3](#m073-secure-record-and-offline-replay). | Fallback to `mock` or `live` |
 | `live` | The M06 behaviour, unchanged. | Mock aliases (they are unknown, 404) |
 
 Startup (`build_service`) refuses contradictory offline configurations: `LIVE_INFERENCE_ENABLED=true`, `PAID_FALLBACK_ENABLED=true`, `REGISTRY_FILE` or `QUOTA_POLICY_FILE` with an offline mode. In an offline mode, it builds a service with no provider, registry or quota manager. LIVE startup is unchanged.
@@ -193,7 +193,7 @@ RECORD, REPLAY, exact or semantic cache, persistent request or response storage,
 
 ## M07.2 protected storage foundation
 
-`src/zerocost_gateway/storage/` provides storage primitives for the future RECORD, REPLAY (M07.3) and exact cache (M07.4) features. **It is not wired into the completion path:** no request reads or writes it, and recording, replay and caching are not gateway features yet. It is disabled by default (`ZEROCOST_STORAGE_ENABLED=false`). When disabled, no key is required, nothing is created, and MOCK and LIVE are unchanged.
+`src/zerocost_gateway/storage/` provides the storage primitives for RECORD and REPLAY (wired in M07.3, below) and the future exact cache (M07.4). In M07.2 itself it was not wired into the completion path; since M07.3, only RECORD and REPLAY open it. It is disabled by default (`ZEROCOST_STORAGE_ENABLED=false`). When disabled, no key is required, nothing is created, and MOCK and LIVE are unchanged.
 
 | Module | Responsibility |
 | --- | --- |
@@ -336,3 +336,111 @@ Anything else is refused and never repaired. Only POSIX is supported. Paths are 
 | `StorageUnavailableError` | 503 | Database error, unsafe path or permissions, collision, foreign database, unsupported schema, integrity check, platform, encryption budget (`nonce_budget`), database replaced while open (`database_substituted`) |
 
 Messages are fixed, and no storage code logs. Nothing falls back to MOCK, LIVE or plaintext.
+
+## M07.3 secure record and offline replay
+
+RECORD captures eligible live completions in the M07.2 protected store; REPLAY serves those exact recordings offline. **Replay is not a cache:** it is a separate operator-selected mode, it serves only exact matches of this principal's recordings, and RECORD never serves stored content. The automatic exact cache is M07.4.
+
+### Mode policy matrix
+
+| Mode | What it does | Startup requires | Never |
+| --- | --- | --- | --- |
+| `mock` (default) | M07.1, unchanged | gateway key | live path, storage |
+| `live` | M06, unchanged | every M05/M06 live setting | recording (it never opens the store, even with `ZEROCOST_STORAGE_ENABLED=true`) |
+| `record` | The unchanged live pipeline, plus persistence of eligible results | every live setting, `ZEROCOST_LIVE_INFERENCE_ENABLED=true`, `ZEROCOST_RECORDING_CONSENT=true`, protected storage (key and path; the store is opened at startup) | paid fallback, serving stored content, recording ineligible output |
+| `replay` | Exact recordings only, offline | protected storage, `ZEROCOST_REPLAY_ALIASES` | live settings, registry or quota files, provider adapter, credential, quota reservation, cooldown, routing statistic, fallback to live or mock |
+
+- **Contradictions refused at startup:** `ZEROCOST_RECORDING_CONSENT` outside `record`; `ZEROCOST_REPLAY_ALIASES` outside `replay`; paid fallback outside `live` (LIVE keeps its own refusal); in `replay`, live inference, registry or quota files, duplicate or `mock-` replay aliases; a wrong storage key or unsafe path in `record` or `replay`.
+- **The mode stays trusted configuration.** No header, body field or alias selects it; unknown body fields fail validation.
+- **The live boundary:** `require_live_dispatch` and the evidence guard (`_authorize_common`) now accept LIVE and RECORD only. Every other check is unchanged.
+
+### Recording consent and scope
+
+`ZEROCOST_RECORDING_CONSENT=true` is the operator's explicit authorization to persist completion text from this workload. RECORD mode alone is not enough, and no request header can grant consent. Completion text can contain sensitive data; it remains sensitive when encrypted, encryption does not make arbitrary data safe, and no general-purpose redaction can guarantee that secrets are removed. The operator decides which workloads may be recorded.
+
+| Recorded (all must hold) | Refused before dispatch (400 `recording_unsupported`) | Returned to the client but not recorded |
+| --- | --- | --- |
+| Non-streaming; no `tools`, `tool_choice` or tool history; text, `json_object` or `json_schema` output; response complete (`finish_reason: stop`), non-empty text, no tool call; validated by the gateway (including the JSON schema); accounting `COMMITTED` with provider usage | streaming, `stream_options`, declared tools, `tool_choice`, tool calls or tool results in the history | truncated (`length`), `content_filter`, empty text, no usage or `UNKNOWN` accounting |
+
+Failed, malformed or rejected provider responses (for example invalid JSON for a schema, or an undeclared tool call) raise their normal errors and are never recorded. Gemini continuation state and thought signatures are never stored: only text requests are recordable, and the payload has no field for them.
+
+### Request identity (recording fingerprint)
+
+`core/recording.py` builds one canonical UTF-8 JSON document (sorted keys, no whitespace, `allow_nan=False`) from the validated request, and the service keys it with the M07.2 HMAC fingerprint (`recording` category, bound to the principal and versioned). Only the 32-byte digest is stored, never the document, prompt or raw request.
+
+| Field | Identity treatment |
+| --- | --- |
+| `identity_version` (1), `contract` (`zerocost/chat.completions/v1`) | Constants; bump on any contract change |
+| `model` | The **requested** public alias (virtual or physical) |
+| `messages` | Order, role and exact content; no Unicode or whitespace normalization |
+| `temperature`, `top_p` | `null` when omitted (the provider default applies), else the float value (`1` and `1.0` match) |
+| `max_tokens` (or `max_completion_tokens`) | Always present: the gateway always sends it, so the default 128 equals an explicit 128 |
+| `stop` | Exact form: `"x"` differs from `["x"]` |
+| `response_format` | Omitted (`null`) differs from `{"type":"text"}`; the full JSON schema is included |
+| `stream` | Always `false` (streaming is refused) |
+| `tools`, `tool_choice`, `stream_options`, tool messages | Refused before identity is computed |
+
+The execution mode is not part of the identity, so a RECORD request and the same REPLAY request match. A field added to `CompletionRequest` or `ChatMessage` without a decision in `core/recording.py` makes recording and replay fail closed (`recording_unsupported`). Lone surrogates are already refused by the request contract. Semantic matching is out of scope.
+
+The identity does not cover the registry: if an alias is later pointed at another target, existing recordings for that alias still match until they expire.
+
+### Principal
+
+`main.authenticate` verifies the bearer first; only then, in RECORD and REPLAY, it derives `principal = HMAC(principal subkey, bearer)` (M07.2) and passes it to the service. It is stable across restarts, never stored raw, and never taken from bodies, prompts, headers, tool content or provider metadata. All clients sharing the gateway key are one principal and one trust domain. Changing the gateway key changes the principal: old recordings become unreachable (indistinguishable from missing) until they expire. There is no identity migration.
+
+### Physical and virtual aliases
+
+- The fingerprint binds the **requested** alias. The store's authenticated `alias` field holds the **response** alias: the physical alias for a physical request, the selected physical public alias for a virtual one (the M06 contract). No payload extension was needed.
+- REPLAY serves a request only if its requested alias is in `ZEROCOST_REPLAY_ALIASES` (otherwise 404 `model_not_found`, as for any unknown alias), and the stored response alias must also be listed (otherwise 403 `replay_alias_unauthorized`). A stored alias is never authorization by itself.
+- No live routing, target identifier or provider model identifier is used or exposed.
+
+### RECORD sequence and failure semantics
+
+1. Authentication; principal derivation.
+2. Pre-dispatch checks (nothing reserved yet): scope; consent and store present; identity; no unexpired recording (409 `recording_exists`); the same request not in flight in this process (409 `recording_in_progress`); the remaining logical budget can hold a maximum-size entry (507 `storage_budget_exhausted`); the store answers (otherwise 503 `recording_unavailable`).
+3. The unchanged live pipeline: authorization, quota reservation, bound dispatch, response validation, reconciliation. `QuotaRepository.finish` now returns the state it committed; the result carries it as `accounting`.
+4. Eligibility of the result (above), then `put` into the protected store.
+
+After step 3 the live completion is final. **A storage failure never fails the request, never repeats the provider call and never changes the accounting:** the validated live completion is returned with `X-ZeroCost-Recording: not_recorded` and a sanitized `X-ZeroCost-Recording-Reason` (`response_ineligible`, `accounting_unconfirmed`, `recording_exists`, `payload_too_large`, `storage_budget_exhausted`, `storage_unavailable`). A successful recording returns `X-ZeroCost-Recording: recorded`. RECORD responses are live output: no synthetic marker, real usage.
+
+There is no atomicity across the quota database and the protected store: a crash between provider completion (accounted) and the storage commit leaves a correctly accounted completion without a recording. Nothing is ever recorded before accounting is final.
+
+### Duplicate policy
+
+A recording is a captured execution, not a refreshed cache entry. An unexpired recording for the same principal and identity is never overwritten: RECORD refuses the request before dispatch (409 `recording_exists`) and never returns the stored content. Concurrent identical requests in one process: the second is refused before dispatch (409 `recording_in_progress`). Across processes, both may dispatch; the first commit wins, and the other returns its live completion with `not_recorded` / `recording_exists` (both executions are accounted). To replace a recording, it must first be removed by the operator or expire. M07.3 ships **no per-recording deletion tool**: the operator either waits for the retention period to end (the next RECORD then replaces it) or stops the gateway and deliberately moves or deletes the whole protected database. A narrow deletion command is a follow-up.
+
+### REPLAY
+
+Sequence: authentication and principal; scope check (400 `recording_unsupported`); requested alias authorized (else 404); request limits; identity; `get` from the store (principal-filtered, key binding, authenticated metadata, expiry, payload format); response alias authorized; response contract re-validated (`finish_reason: stop`, the request's JSON schema).
+
+| Outcome | Status and code |
+| --- | --- |
+| Hit | 200, the recorded text; `usage: null`; `system_fingerprint: zerocost-replay-v1`; a fresh `chatcmpl-replay-…` id |
+| No recording, or another principal's | 404 `replay_not_found` (identical body and headers) |
+| Expired | 404 `replay_expired` |
+| Tampered, undecryptable or unsupported entry, or contract mismatch | 500 `recording_integrity` |
+| Response alias not authorized | 403 `replay_alias_unauthorized` |
+| Store unavailable | 503 `storage_unavailable` |
+
+Every REPLAY response, including errors, carries `X-ZeroCost-Synthetic: replay`. Historical provider usage is not stored and never reported. `/v1/models` lists exactly `ZEROCOST_REPLAY_ALIASES`, never aliases found in storage. REPLAY performs no credential lookup, quota reservation, cooldown or routing-statistic update, and the live boundary still refuses it.
+
+### Errors and retries
+
+| Code | Status | When | Retry? |
+| --- | --- | --- | --- |
+| `recording_disabled` | 503 | RECORD without store or consent (normally refused at startup) | No: configuration |
+| `recording_unsupported` | 400 | Request outside the recordable scope | No |
+| `recording_exists` | 409 | Unexpired recording exists | No: wait for expiry or remove the store (no per-recording tool yet) |
+| `recording_in_progress` | 409 | Same request being recorded | After the first completes (it will then be `recording_exists`) |
+| `recording_unavailable` | 503 | Store check failed before dispatch | Only after the operator fixes storage |
+| `storage_budget_exhausted` | 507 | Budget cannot hold another recording | After cleanup or a larger budget |
+| `replay_not_found`, `replay_expired` | 404 | Miss | No |
+| `recording_integrity` | 500 | Corrupt or unsupported recording | No |
+| `replay_alias_unauthorized` | 403 | Response alias not authorized | No: configuration |
+| `storage_unavailable` | 503 | Store failed in REPLAY | Only after the operator fixes storage |
+
+The gateway never retries. OpenAI SDKs retry 409 and 5xx by default; RECORD and REPLAY clients should set `max_retries=0`. A retried 409 or 5xx is refused again before dispatch, so a retry cannot spend quota twice.
+
+### Retention and key custody
+
+Recordings use the M07.2 recording retention (default 7 days, `ZEROCOST_STORAGE_RECORDING_RETENTION_SECONDS`) and the logical budget. Expired recordings are pruned by the next write or by `cleanup()`; there is no background worker. The storage key must be stored like a credential, outside the repository; losing it makes every recording unreadable, and a different key makes the store refuse to open.

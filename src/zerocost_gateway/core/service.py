@@ -1,6 +1,7 @@
 """Single explicit-target completion orchestration."""
 
 import asyncio
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -19,13 +20,13 @@ from zerocost_gateway.config.registry import Registry, load_config
 from zerocost_gateway.credentials.manager import CredentialManager
 from zerocost_gateway.domain.contracts import (
     CompletionRequest,
+    CompletionResult,
     ModelDescriptor,
     NamedToolChoice,
     RoutingTarget,
     is_reserved_mock_alias,
 )
 from zerocost_gateway.domain.errors import (
-    ExecutionModeUnavailableError,
     GatewayError,
     InvalidRequestError,
     InvalidReservationError,
@@ -37,8 +38,19 @@ from zerocost_gateway.domain.errors import (
     ProviderResponseError,
     ProviderUnavailableError,
     QuotaConfigurationError,
+    RecordingBudgetExhaustedError,
+    RecordingDisabledError,
+    RecordingExistsError,
+    RecordingInProgressError,
+    RecordingIntegrityError,
+    RecordingUnavailableError,
+    RecordingUnsupportedError,
+    ReplayAliasUnauthorizedError,
+    ReplayExpiredError,
+    ReplayNotFoundError,
     RoutingBudgetError,
     RoutingUnavailableError,
+    StorageServiceUnavailableError,
     UnsupportedCapabilityError,
     ZeroCostPolicyError,
 )
@@ -52,11 +64,11 @@ from zerocost_gateway.security.dispatch import (
     binding_for,
     enforce_adapter,
     enforce_capabilities,
+    enforce_request_limits,
     request_fingerprint,
 )
 from zerocost_gateway.security.guard import enforce, enforce_registry
 from zerocost_gateway.security.modes import (
-    UNAVAILABLE_MODES,
     require_live_dispatch,
     validate_mode_configuration,
 )
@@ -78,8 +90,13 @@ class CompletionService:
         provider_factory: Callable | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         stream_transport=None,
+        store=None,
     ):
         self.settings, self.provider, self.resolver = settings, provider, resolver
+        # M07.3: the protected store, opened at startup only in RECORD and REPLAY.
+        self.store = store
+        self._recording_lock = threading.Lock()
+        self._recording_inflight = set()
         self.registry = registry
         self.provider_factory = provider_factory
         self._clock = monotonic
@@ -105,8 +122,10 @@ class CompletionService:
         )
 
     def available_models(self, *, owner_attested_local: bool = False) -> list[str]:
-        if self.settings.execution_mode in UNAVAILABLE_MODES:
-            raise ExecutionModeUnavailableError()
+        if self.settings.execution_mode == "replay":
+            # Only the operator-authorized replay aliases: never aliases found in storage,
+            # so discovery reveals nothing about any principal's recordings.
+            return list(self.settings.replay_aliases)
         if self.settings.execution_mode == "mock":
             from zerocost_gateway.core.mock import MockEngine
 
@@ -193,6 +212,16 @@ class CompletionService:
     def client_identity(self, bearer: str) -> bytes:
         return hmac.digest(self._client_identity_key, bearer.encode(), hashlib.sha256)
 
+    def storage_principal(self, bearer: str):
+        """The stable storage principal of an *already authenticated* gateway bearer.
+
+        Derived only from the storage master key and the bearer (M07.2), so it survives
+        restarts; the bearer is never stored. ``None`` when no store is open.
+        """
+        if self.store is None:
+            return None
+        return self.store.keys.principal_for_authenticated_bearer(bearer)
+
     async def complete(
         self,
         request: CompletionRequest,
@@ -200,66 +229,47 @@ class CompletionService:
         owner_attested_local: bool = False,
         stream_sink=None,
         client_identity=None,
+        storage_principal=None,
+        response_headers=None,
     ) -> dict:
+        """``response_headers``, if given, receives the sanitized RECORD outcome headers."""
         request_id, started = uuid.uuid4().hex, time.monotonic()
         outcome = "success"
         try:
-            if self.settings.execution_mode in UNAVAILABLE_MODES:
-                raise ExecutionModeUnavailableError()
             try:
                 request = CompletionRequest.model_validate(request.model_dump(exclude_unset=True))
             except (ValidationError, AttributeError, TypeError, ValueError):
                 raise InvalidRequestError() from None
             if self.settings.execution_mode == "mock":
                 return self._mock_complete(request)
+            if self.settings.execution_mode == "replay":
+                return await self._replay_complete(request, storage_principal)
             if is_reserved_mock_alias(request.model):
                 # Synthetic-only namespace: unknown to LIVE, never routed or dispatched.
                 raise ModelNotFoundError()
             require_live_dispatch(self.settings, request.model)
-            if self.registry is not None:
-                if any(v.id == request.model for v in self.registry.config.virtual_models):
-                    result, selected = await self._virtual_complete(
-                        request, owner_attested_local, request_id, stream_sink, client_identity
+            recording = None
+            if self.settings.execution_mode == "record":
+                # Scope, consent, storage and duplicates are checked before any dispatch.
+                recording = await asyncio.to_thread(
+                    self._record_prepare, request, storage_principal
+                )
+            try:
+                alias, result = await self._live_complete(
+                    request, owner_attested_local, request_id, stream_sink, client_identity
+                )
+                response = self._response(alias, result)
+                if recording is not None:
+                    headers = await asyncio.to_thread(
+                        self._record_persist, recording, alias, result
                     )
-                    return self._response(selected, result)
-                result = await self._registry_complete(
-                    request,
-                    owner_attested_local,
-                    request_id,
-                    stream_sink=stream_sink,
-                    client_identity=client_identity,
-                )
-                return self._response(request.model, result)
-            if not self.model.public_model_id or request.model != self.model.public_model_id:
-                raise ModelNotFoundError()
-            if request.stream:
-                raise InvalidRequestError()
-            enforce(
-                self.settings,
-                self.model,
-                self.target,
-                request,
-                owner_attested_local=owner_attested_local,
-            )
-
-            def authorize():
-                enforce(
-                    self.settings,
-                    self.model,
-                    self.target,
-                    request,
-                    owner_attested_local=owner_attested_local,
-                )
-
-            result = await self._execute(
-                request,
-                request_id,
-                self.target,
-                self.provider,
-                lambda: self.resolver(self.target.secret_reference),
-                authorize,
-            )
-            return self._response(self.model.public_model_id, result)
+                    if response_headers is not None:
+                        response_headers.update(headers)
+                return response
+            finally:
+                if recording is not None:
+                    with self._recording_lock:
+                        self._recording_inflight.discard(recording[1].digest)
         except GatewayError as exc:
             outcome = exc.code
             raise
@@ -280,6 +290,195 @@ class CompletionService:
                     }
                 )
             )
+
+    async def _live_complete(
+        self, request, owner_attested_local, request_id, stream_sink, client_identity
+    ):
+        """The unchanged LIVE pipeline; returns the public response alias and the result."""
+        if self.registry is not None:
+            if any(v.id == request.model for v in self.registry.config.virtual_models):
+                result, selected = await self._virtual_complete(
+                    request, owner_attested_local, request_id, stream_sink, client_identity
+                )
+                return selected, result
+            result = await self._registry_complete(
+                request,
+                owner_attested_local,
+                request_id,
+                stream_sink=stream_sink,
+                client_identity=client_identity,
+            )
+            return request.model, result
+        if not self.model.public_model_id or request.model != self.model.public_model_id:
+            raise ModelNotFoundError()
+        if request.stream:
+            raise InvalidRequestError()
+        enforce(
+            self.settings,
+            self.model,
+            self.target,
+            request,
+            owner_attested_local=owner_attested_local,
+        )
+
+        def authorize():
+            enforce(
+                self.settings,
+                self.model,
+                self.target,
+                request,
+                owner_attested_local=owner_attested_local,
+            )
+
+        result = await self._execute(
+            request,
+            request_id,
+            self.target,
+            self.provider,
+            lambda: self.resolver(self.target.secret_reference),
+            authorize,
+        )
+        return self.model.public_model_id, result
+
+    # --- M07.3 RECORD and REPLAY ---------------------------------------------------
+
+    def _recording_fingerprint(self, request, principal):
+        from zerocost_gateway.core.recording import RECORDING_CATEGORY, canonical_request
+        from zerocost_gateway.storage.errors import StorageError, StorageFormatError
+
+        canonical = canonical_request(request)
+        try:
+            return self.store.keys.fingerprint(principal, RECORDING_CATEGORY, canonical)
+        except StorageFormatError:
+            raise RecordingUnsupportedError() from None
+        except StorageError:
+            raise StorageServiceUnavailableError() from None
+
+    def _record_prepare(self, request, principal):
+        """Pre-dispatch RECORD checks; returns ``(principal, fingerprint)`` or raises.
+
+        Nothing has been reserved or dispatched when this raises.
+        """
+        from zerocost_gateway.core.recording import (
+            ENVELOPE_OVERHEAD_BYTES,
+            RECORDING_CATEGORY,
+            check_recordable_request,
+        )
+        from zerocost_gateway.storage.errors import StorageError
+
+        check_recordable_request(request)
+        if self.store is None or principal is None or not self.settings.recording_consent:
+            raise RecordingDisabledError()
+        try:
+            fingerprint = self._recording_fingerprint(request, principal)
+        except StorageServiceUnavailableError:
+            raise RecordingUnavailableError() from None
+        try:
+            if self.store.exists(principal, RECORDING_CATEGORY, fingerprint):
+                raise RecordingExistsError()
+            needed = self.settings.storage_max_entry_bytes + ENVELOPE_OVERHEAD_BYTES
+            if self.store.available_bytes() < needed:
+                raise RecordingBudgetExhaustedError()
+        except StorageError:
+            raise RecordingUnavailableError() from None
+        with self._recording_lock:
+            if fingerprint.digest in self._recording_inflight:
+                raise RecordingInProgressError()
+            self._recording_inflight.add(fingerprint.digest)
+        return principal, fingerprint
+
+    def _record_persist(self, recording, alias, result) -> dict:
+        """Persist an eligible, COMMITTED live result; never raises, never re-dispatches.
+
+        The live completion and its accounting are final here. A storage failure only
+        changes the sanitized outcome headers.
+        """
+        from zerocost_gateway.core.recording import (
+            NOT_RECORDED,
+            RECORDED,
+            RECORDING_CATEGORY,
+            RECORDING_HEADER,
+            RECORDING_REASON_HEADER,
+            ineligibility,
+        )
+        from zerocost_gateway.storage.errors import (
+            StorageBudgetExhausted,
+            StorageConflictError,
+            StoragePayloadTooLarge,
+        )
+        from zerocost_gateway.storage.payload import StoredCompletion
+
+        principal, fingerprint = recording
+        reason = ineligibility(result)
+        if reason is None:
+            try:
+                # Data minimization: text and finish reason only. Historical usage is not
+                # stored, so a replay can never report it as new usage.
+                payload = StoredCompletion(content=result.content, finish_reason="stop")
+                self.store.put(principal, RECORDING_CATEGORY, fingerprint, alias, payload)
+            except StorageConflictError:
+                reason = "recording_exists"
+            except StoragePayloadTooLarge:
+                reason = "payload_too_large"
+            except StorageBudgetExhausted:
+                reason = "storage_budget_exhausted"
+            except Exception:
+                reason = "storage_unavailable"
+        if reason is None:
+            return {RECORDING_HEADER: RECORDED}
+        diagnostics.warning(json.dumps({"event": "recording_not_persisted", "reason": reason}))
+        return {RECORDING_HEADER: NOT_RECORDED, RECORDING_REASON_HEADER: reason}
+
+    async def _replay_complete(self, request, principal):
+        """Serve an exact protected recording: no provider, credential, quota or routing."""
+        from zerocost_gateway.core.recording import (
+            RECORDING_CATEGORY,
+            REPLAY_FINGERPRINT,
+            check_recordable_request,
+        )
+        from zerocost_gateway.storage.errors import (
+            StorageEntryExpired,
+            StorageEntryNotFound,
+            StorageError,
+            StorageFormatError,
+            StorageIntegrityError,
+        )
+
+        check_recordable_request(request)
+        authorized = self.settings.replay_aliases
+        if is_reserved_mock_alias(request.model) or request.model not in authorized:
+            raise ModelNotFoundError()
+        enforce_request_limits(self.settings, request)
+        if self.store is None or principal is None:
+            raise StorageServiceUnavailableError()
+        fingerprint = self._recording_fingerprint(request, principal)
+        try:
+            alias, payload = await asyncio.to_thread(
+                self.store.get, principal, RECORDING_CATEGORY, fingerprint
+            )
+        except StorageEntryNotFound:
+            raise ReplayNotFoundError() from None
+        except StorageEntryExpired:
+            raise ReplayExpiredError() from None
+        except (StorageIntegrityError, StorageFormatError):
+            raise RecordingIntegrityError() from None
+        except StorageError:
+            raise StorageServiceUnavailableError() from None
+        # A stored alias is data, never authorization: it must be authorized here too.
+        if is_reserved_mock_alias(alias) or alias not in authorized:
+            raise ReplayAliasUnauthorizedError()
+        if payload.finish_reason != "stop" or not payload.content:
+            raise RecordingIntegrityError()
+        result = CompletionResult(
+            f"chatcmpl-replay-{uuid.uuid4().hex}", int(time.time()), payload.content, "stop", None
+        )
+        try:
+            self._post_check(request, result, None)  # the request's response contract
+        except ProviderResponseError:
+            raise RecordingIntegrityError() from None
+        response = self._response(alias, result)
+        response["system_fingerprint"] = REPLAY_FINGERPRINT
+        return response
 
     async def _registry_complete(
         self,
@@ -751,7 +950,7 @@ class CompletionService:
         if attempt is not None:
             self.routing_stats.observe(attempt.target_id, True, time.monotonic() - started)
             attempt.outcome = "success"
-        await asyncio.to_thread(
+        accounting = await asyncio.to_thread(
             manager.repository.finish,
             reservation,
             limits,
@@ -760,6 +959,8 @@ class CompletionService:
             target_id=binding.target_id,
             binding=binding,
         )
+        # The ledger's own final state (M07.3 records only COMMITTED results).
+        result = dataclasses.replace(result, accounting=accounting)
         # Validate completed tool calls only after actual usage has been reconciled.
         self._post_check(request, result, target)
         from zerocost_gateway.providers.gemini_native import GeminiNativeProvider
@@ -878,18 +1079,27 @@ def build_service(settings: Settings) -> CompletionService:
     from zerocost_gateway.storage.config import validate_storage_settings
 
     validate_storage_settings(settings)
-    if settings.execution_mode != "live":
+    store = None
+    if settings.execution_mode in {"record", "replay"}:
+        # M07.3: open (or create) the protected store now, so a missing, wrong or unsafe
+        # key, path or database fails at startup. LIVE never opens it, even if enabled.
+        from zerocost_gateway.storage.config import open_protected_store
+
+        store = open_protected_store(settings)
+    if settings.execution_mode in {"mock", "replay"}:
         # Offline modes load no registry, quota database, provider adapter or credential.
-        return CompletionService(settings, None)
+        return CompletionService(settings, None, store=store)
     from zerocost_gateway.providers.litellm_adapter import LiteLLMProvider
 
     if settings.registry_file:
         registry = load_config(settings.registry_file)
         if any(limit.enabled for limit in registry.config.quota_limits):
             manager_for(settings, registry)
-        return CompletionService(settings, None, registry=registry)
+        return CompletionService(settings, None, registry=registry, store=store)
     if settings.quota_policy_file:
         manager_for(settings, None)
     return CompletionService(
-        settings, LiteLLMProvider(settings.provider_model, settings.provider_timeout_seconds)
+        settings,
+        LiteLLMProvider(settings.provider_model, settings.provider_timeout_seconds),
+        store=store,
     )

@@ -58,7 +58,7 @@ The gateway has one Bearer key; every client using it is one principal. Gemini c
 
 The execution mode is trusted operator configuration; requests cannot choose it. MOCK, the default, is fully synthetic. It never builds a provider adapter or HTTP client, never resolves a credential, and never opens the quota database. It records no cooldown or routing statistic and depends on no evidence freshness.
 
-Gateway authentication, the body size limit, request validation and the shared request limits still apply. Live aliases are refused with `dispatch_denied`, and unknown aliases with 404. REPLAY and RECORD refuse every request with 501 and never fall back.
+Gateway authentication, the body size limit, request validation and the shared request limits still apply. Live aliases are refused with `dispatch_denied`, and unknown aliases with 404. (M07.1 refused REPLAY and RECORD with 501; M07.3 implements them, see below.)
 
 Offline modes refuse, at startup, any configuration that would otherwise suggest live behaviour: live inference enabled, paid fallback enabled, or a registry or quota policy file. `require_live_dispatch` guards each live entry point independently of the evidence guard.
 
@@ -100,3 +100,28 @@ M07.2 adds storage primitives only. Nothing records, replays or caches requests,
 - Changing the gateway key gives clients a new principal with no access to the old entries. Changing the storage key makes the database refuse to open until the original key is restored. Key rotation is not implemented.
 - The `size` column is accounting data and is not authenticated; altering it can distort the logical budget, not the stored content. Expiry trusts the system clock.
 - The `cryptography` wheels bundle their own OpenSSL (4.1.1 in the locked 51.0.1 wheels), separate from the reviewed system OpenSSL 3.5.9. See [DEPENDENCY_SECURITY_REVIEW](DEPENDENCY_SECURITY_REVIEW.md).
+
+## M07.3 record and replay threat model
+
+RECORD persists eligible live completions; REPLAY serves them offline. Design and contracts: [ARCHITECTURE](ARCHITECTURE.md#m073-secure-record-and-offline-replay). The M07.2 storage controls and their retained limitations apply unchanged.
+
+| Threat | Control |
+| --- | --- |
+| Recording without authorization | Disabled by default. RECORD needs `ZEROCOST_RECORDING_CONSENT=true`, live authorization and protected storage, all checked at startup. No request can grant consent or select a mode. LIVE never records. |
+| Recording sensitive or unsafe content | Narrow scope: non-streaming text or validated JSON, no tools or tool history, complete (`stop`), `COMMITTED` accounting. Only text and finish reason are stored; no prompts, raw requests or responses, usage, provider metadata, tool calls or Gemini signatures. |
+| Prompt disclosure from the store | Request identity is a keyed HMAC of a canonical document; neither the document nor the prompt is persisted. Tests scan the database, WAL and SHM for prompt, answer, key and canonical bytes. |
+| Cross-principal replay | Principal derived after authentication from the bearer only; every lookup is principal-filtered. Another principal's recording returns the same 404 body and headers as a missing one. Discovery lists only configured aliases. |
+| Replay silently going live | REPLAY builds no provider, registry or quota manager, resolves no credential, and the live boundary refuses it. Misses and errors never fall back. Tests make every live constructor and lookup raise during replay. |
+| Stored alias used as authorization | Requested and stored response aliases must both be in `ZEROCOST_REPLAY_ALIASES`; the stored alias is authenticated metadata, never authorization. |
+| Tampered or substituted recording | AES-256-GCM with authenticated metadata, key binding and per-transaction substitution checks (M07.2); the response contract is re-validated on replay. Failures return 500 `recording_integrity` without content. |
+| Double spending | Duplicates, an in-flight duplicate in the same process, unsupported requests, a full budget and storage failures are refused before reservation. A storage failure after completion never re-dispatches. |
+| Misreported consumption | Replay reports `usage: null` and is marked `X-ZeroCost-Synthetic: replay`; RECORD responses keep their real usage and are not marked synthetic. |
+
+**Known limitations (no stronger claims are made):**
+
+- Recorded completion text is sensitive. Encryption protects it at rest against theft of the database alone, not against a compromised gateway, the storage key holder or the operator. No redaction is applied or claimed.
+- No atomicity between the quota database and the protected store: a crash after a provider completion leaves correct accounting without a recording.
+- Across separate gateway processes, two identical RECORD requests can both dispatch; one recording is kept and both executions are accounted.
+- The identity binds the requested alias, not the registry target: re-pointing an alias does not invalidate its recordings until they expire.
+- No per-recording deletion tool exists yet; replacing a recording requires expiry or a deliberate removal of the store.
+- All clients sharing the gateway key are one principal. Rotating the gateway key makes earlier recordings unreachable (not deleted).

@@ -4,7 +4,7 @@ import hmac
 from importlib.metadata import version
 from ipaddress import ip_address
 
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -62,7 +62,10 @@ class RequestSizeLimit:
 
 
 class SyntheticMarker:
-    """MOCK mode only: mark every response as synthetic with a documented gateway header.
+    """MOCK and REPLAY only: mark every response with a documented gateway header.
+
+    ``X-ZeroCost-Synthetic: mock`` (synthetic) or ``replay`` (a recorded historical
+    response). RECORD and LIVE responses are never marked.
 
     A header (plus ``system_fingerprint`` on completions) keeps OpenAI-compatible SDKs
     working; no non-standard body field is added.
@@ -114,12 +117,16 @@ def create_app(
     app.state.settings = settings
     app.state.service = service or build_service(settings)
     app.add_middleware(RequestSizeLimit, limit=settings.max_request_bytes)
-    if settings.execution_mode == "mock":
+    if settings.execution_mode in {"mock", "replay"}:
         from zerocost_gateway.core.mock import SYNTHETIC_HEADER, SYNTHETIC_HEADER_VALUE
+        from zerocost_gateway.core.recording import REPLAY_HEADER_VALUE
 
-        app.add_middleware(SyntheticMarker, name=SYNTHETIC_HEADER, value=SYNTHETIC_HEADER_VALUE)
+        marker = (
+            SYNTHETIC_HEADER_VALUE if settings.execution_mode == "mock" else REPLAY_HEADER_VALUE
+        )
+        app.add_middleware(SyntheticMarker, name=SYNTHETIC_HEADER, value=marker)
 
-    async def authenticate(authorization: str | None = Header(default=None)):
+    async def authenticate(request: Request, authorization: str | None = Header(default=None)):
         expected = settings.gateway_api_key.get_secret_value() if settings.gateway_api_key else ""
         scheme, _, supplied = (authorization or "").partition(" ")
         if (
@@ -129,6 +136,10 @@ def create_app(
             or not hmac.compare_digest(supplied.encode(), expected.encode())
         ):
             raise AuthenticationError()
+        if settings.execution_mode in {"record", "replay"}:
+            # M07.3: the stable storage principal, derived only here, after authentication,
+            # from the verified bearer (never from bodies, prompts or other headers).
+            request.state.storage_principal = app.state.service.storage_principal(supplied)
         return app.state.service.client_identity(supplied)
 
     @app.exception_handler(GatewayError)
@@ -190,7 +201,10 @@ def create_app(
 
     @app.post("/v1/chat/completions", dependencies=[Depends(authenticate)])
     async def completions(
-        body: CompletionRequest, request: Request, client_identity: bytes = Depends(authenticate)
+        body: CompletionRequest,
+        request: Request,
+        response: Response,
+        client_identity: bytes = Depends(authenticate),
     ):
         if body.stream:
             from zerocost_gateway.core.streams import StreamSink
@@ -199,11 +213,16 @@ def create_app(
                 app.state.service, body, local_development and is_loopback_request(request)
             )
             return StreamingResponse(sink.events(), media_type="text/event-stream")
-        return await app.state.service.complete(
+        outcome_headers = {}
+        result = await app.state.service.complete(
             body,
             owner_attested_local=local_development and is_loopback_request(request),
             client_identity=client_identity,
+            storage_principal=getattr(request.state, "storage_principal", None),
+            response_headers=outcome_headers,
         )
+        response.headers.update(outcome_headers)  # RECORD outcome only; sanitized values
+        return result
 
     return app
 

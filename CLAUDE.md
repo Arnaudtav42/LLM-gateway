@@ -4,8 +4,8 @@
 
 ## Start of every session
 
-1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M07_2_VALIDATION_REPORT.md`; see also `M07_1_VALIDATION_REPORT.md` and `M06_VALIDATION_REPORT.md`).
-   Current milestone: M07 (IN_PROGRESS). M07.1 and M07.2 are VALIDATED (2026-12-04); M07.3 Record & Replay is authorized and in progress; the approved order is M07.1 → M07.2 Protected Storage → M07.3 Record & Replay → M07.4 Exact Cache. Each sub-milestone needs explicit owner authorization.
+1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M07_3_VALIDATION_REPORT.md`; see also `M07_2_VALIDATION_REPORT.md`, `M07_1_VALIDATION_REPORT.md` and `M06_VALIDATION_REPORT.md`).
+   Current milestone: M07 (IN_PROGRESS). M07.1 and M07.2 are VALIDATED (2026-12-04); M07.3 Record & Replay is VALIDATED (offline integration only; live RECORD not validated); M07.4 Exact Cache & Storage Administration is authorized and in progress; the approved order is M07.1 → M07.2 Protected Storage → M07.3 Record & Replay → M07.4 Exact Cache. Each sub-milestone needs explicit owner authorization.
 2. Inspect the repository: `git status --short`, `git log` (the repository may still have no commits, so untracked files are real project code).
 3. Work only on the milestone the owner has explicitly authorized. Stop after it, report, and wait. Never start the next milestone and never mark a milestone VALIDATED: only the owner does.
 
@@ -19,6 +19,7 @@
 
 - Never read, print or request real secrets. Do not open `.env.local`, `.env.owner-local`, `config/*.local.yaml` or other private files; use `.env.example` and `config/*.example.yaml`.
 - Never read, generate for, or use the owner's protected storage key (`ZEROCOST_STORAGE_KEY`) or the owner's protected storage database. Tests use synthetic keys and temporary databases only.
+- Never run RECORD against a real provider: it is live inference. Use the synthetic harness (`examples/record_replay_offline.py`, `tests/integration/test_record_replay_m07.py`).
 - Never run live inference. Live smoke tests are owner-operated only ([docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md)); document the exact command for the owner instead.
 
 ## Git

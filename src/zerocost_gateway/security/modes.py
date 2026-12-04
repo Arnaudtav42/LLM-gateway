@@ -1,56 +1,109 @@
-"""Execution-mode policy (M07.1): trusted operator configuration only, fail closed.
+"""Execution-mode policy (M07.1, M07.3): trusted operator configuration only, fail closed.
 
 The mode comes from ``Settings.execution_mode`` (``ZEROCOST_EXECUTION_MODE``). No request
 header, body field, tool argument or alias can select or change it.
 
 - ``mock``   (default): deterministic synthetic responses; never reaches the live path.
-- ``replay`` / ``record``: not available until M07.3; every request is refused with
-  ``ExecutionModeUnavailableError``. Neither falls back to ``mock`` or ``live``.
-- ``live``:  the M06 behaviour, unchanged.
+- ``replay``: offline. Serves only exact protected recordings of this principal, for
+  operator-authorized replay aliases; no provider, credential, quota or routing access.
+- ``record``: the unchanged LIVE pipeline (every M05/M06 check, bound reservation and
+  accounting) plus controlled persistence of eligible completions. It needs explicit
+  operator recording consent and protected storage.
+- ``live``:  the M06 behaviour, unchanged. It never records.
+
+No mode falls back to another.
 """
 
 from zerocost_gateway.domain.contracts import is_reserved_mock_alias
 from zerocost_gateway.domain.errors import ZeroCostPolicyError
 
-OFFLINE_MODES = frozenset({"mock", "replay", "record"})
-UNAVAILABLE_MODES = frozenset({"replay", "record"})
+OFFLINE_MODES = frozenset({"mock", "replay"})
+# Modes allowed through the live dispatch boundary: RECORD is an authorized LIVE execution.
+LIVE_EXECUTION_MODES = frozenset({"live", "record"})
 
 
 class ExecutionModeConfigurationError(ValueError):
     """Startup refusal for a contradictory configuration; the message names no value."""
 
 
+def is_live_execution(settings) -> bool:
+    return settings.execution_mode in LIVE_EXECUTION_MODES
+
+
 def validate_mode_configuration(settings) -> None:
     """Refuse, at startup, configurations that contradict the selected execution mode.
 
     Offline modes never silently enable live behaviour, so live switches and live target
-    files are refused instead of being ignored. In every mode, the legacy public alias may
-    not use the reserved ``mock-`` namespace (registry aliases are checked at load).
+    files are refused instead of being ignored. RECORD and REPLAY settings are refused
+    outside their own mode, so that no setting looks effective when it is not. In every
+    mode, the legacy public alias may not use the reserved ``mock-`` namespace (registry
+    aliases are checked at load).
     """
+    mode = settings.execution_mode
     if is_reserved_mock_alias(settings.public_model):
         raise ExecutionModeConfigurationError(
             "ZEROCOST_PUBLIC_MODEL uses the reserved mock- alias namespace"
         )
-    if settings.execution_mode not in OFFLINE_MODES:
+    if settings.paid_fallback_enabled:
+        if mode != "live":  # LIVE keeps its own M05/M06 refusal at the authorization guard
+            raise ExecutionModeConfigurationError("paid fallback is never allowed")
+    if settings.recording_consent and mode != "record":
+        raise ExecutionModeConfigurationError(
+            "ZEROCOST_RECORDING_CONSENT applies only to ZEROCOST_EXECUTION_MODE=record"
+        )
+    if settings.replay_aliases and mode != "replay":
+        raise ExecutionModeConfigurationError(
+            "ZEROCOST_REPLAY_ALIASES applies only to ZEROCOST_EXECUTION_MODE=replay"
+        )
+    if mode == "record":
+        if not settings.live_inference_enabled:
+            raise ExecutionModeConfigurationError(
+                "record mode is a live execution and requires ZEROCOST_LIVE_INFERENCE_ENABLED"
+            )
+        if not settings.recording_consent:
+            raise ExecutionModeConfigurationError(
+                "record mode requires explicit ZEROCOST_RECORDING_CONSENT=true"
+            )
+        if not settings.storage_enabled:
+            raise ExecutionModeConfigurationError(
+                "record mode requires protected storage (ZEROCOST_STORAGE_ENABLED=true)"
+            )
+        return
+    if mode not in OFFLINE_MODES:
         return
     if settings.live_inference_enabled:
         raise ExecutionModeConfigurationError(
             "ZEROCOST_LIVE_INFERENCE_ENABLED=true contradicts an offline execution mode"
         )
-    if settings.paid_fallback_enabled:
-        raise ExecutionModeConfigurationError("paid fallback is never allowed")
     if settings.registry_file or settings.quota_policy_file:
         raise ExecutionModeConfigurationError(
             "live target files (ZEROCOST_REGISTRY_FILE, ZEROCOST_QUOTA_POLICY_FILE) are not "
             "loaded in an offline execution mode; unset them or select live explicitly"
         )
+    if mode == "replay":
+        if not settings.storage_enabled:
+            raise ExecutionModeConfigurationError(
+                "replay mode requires protected storage (ZEROCOST_STORAGE_ENABLED=true)"
+            )
+        if not settings.replay_aliases:
+            raise ExecutionModeConfigurationError(
+                "replay mode requires explicit offline alias authorization "
+                "(ZEROCOST_REPLAY_ALIASES)"
+            )
+        if len(set(settings.replay_aliases)) != len(settings.replay_aliases):
+            raise ExecutionModeConfigurationError("ZEROCOST_REPLAY_ALIASES has duplicates")
+        if any(is_reserved_mock_alias(alias) for alias in settings.replay_aliases):
+            raise ExecutionModeConfigurationError(
+                "ZEROCOST_REPLAY_ALIASES uses the reserved mock- alias namespace"
+            )
 
 
 def require_live_dispatch(settings, alias=None) -> None:
     """Structural guard at every live dispatch boundary, independent of evidence checks.
 
-    ``alias`` is the public alias about to be dispatched: a reserved mock alias never
-    reaches a live provider, whatever the configuration.
+    Only LIVE and RECORD may dispatch. ``alias`` is the public alias about to be
+    dispatched: a reserved mock alias never reaches a live provider, whatever the
+    configuration.
     """
-    if settings.execution_mode != "live" or is_reserved_mock_alias(alias):
+    if not is_live_execution(settings) or is_reserved_mock_alias(alias):
         raise ZeroCostPolicyError("dispatch_denied")

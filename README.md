@@ -17,7 +17,7 @@ uv run --locked uvicorn zerocost_gateway.main:app --host 127.0.0.1 --port 8000
 
 ## Live configuration and billing
 
-Live use requires an authorized account and credential and independent verification of current model availability, account free-tier eligibility, effective provider-side billing protection and quota scopes. Configuration must bind current evidence to the exact target. See [.env.example](.env.example) and [registry setup](docs/M02_CONFIGURATION.md). The guard rejects stale or missing verification, unapproved models, unknown policies, invalid secrets, disabled live execution and enabled paid fallback. Mock, replay and record modes are not implemented and cannot silently execute live. It does **not** independently check the provider account or verify that the evidence exists. A local Boolean or evidence string is not proof of provider-side protection. SQLite quotas enforce configured local limits but cannot see provider usage from other clients.
+Live use requires an authorized account and credential and independent verification of current model availability, account free-tier eligibility, effective provider-side billing protection and quota scopes. Configuration must bind current evidence to the exact target. See [.env.example](.env.example) and [registry setup](docs/M02_CONFIGURATION.md). The guard rejects stale or missing verification, unapproved models, unknown policies, invalid secrets, disabled live execution and enabled paid fallback. Mock and replay are offline and cannot execute live; record is an explicitly consented live mode. It does **not** independently check the provider account or verify that the evidence exists. A local Boolean or evidence string is not proof of provider-side protection. SQLite quotas enforce configured local limits but cannot see provider usage from other clients.
 
 On 2026-12-01, [Groq's model list](https://console.groq.com/docs/models) included `openai/gpt-oss-20b`, its [rate-limit documentation](https://console.groq.com/docs/rate-limits) showed a free-plan entry, and its [LiteLLM documentation](https://console.groq.com/docs/litellm) showed the `groq/` provider prefix. [Billing documentation](https://console.groq.com/docs/billing-faqs) distinguishes Free and paid Developer plans. None verifies a particular account. The implementation uses the official Groq API endpoint. The owner reports that a localhost smoke request returned HTTP 200 and subsequently appeared on the Groq usage dashboard. This was not independently observed; no response content, latency or token usage was supplied.
 
@@ -95,12 +95,24 @@ Scenario aliases: `mock-text`, `mock-agent`, `mock-json`, `mock-rate-limit`, `mo
 
 ### Protected storage foundation (M07.2)
 
-`src/zerocost_gateway/storage/` contains encrypted, principal-bound storage primitives for future record, replay and exact-cache work. It is **disabled by default and not used by any request**: recording, replay and caching are not available yet. Generate a synthetic or test key with `python -m zerocost_gateway.storage.keygen`, and store real keys like credentials, outside the repository. See [ARCHITECTURE](docs/ARCHITECTURE.md#m072-protected-storage-foundation) and [SECURITY](docs/SECURITY.md#m072-protected-storage-threat-model).
+`src/zerocost_gateway/storage/` contains encrypted, principal-bound storage primitives. It is **disabled by default**; since M07.3 only RECORD and REPLAY use it, and the exact cache is not available yet. Generate a synthetic or test key with `python -m zerocost_gateway.storage.keygen`, and store real keys like credentials, outside the repository. See [ARCHITECTURE](docs/ARCHITECTURE.md#m072-protected-storage-foundation) and [SECURITY](docs/SECURITY.md#m072-protected-storage-threat-model).
+
+### Record and offline replay (M07.3)
+
+`ZEROCOST_EXECUTION_MODE=record` runs the normal live pipeline and stores eligible completions (non-streaming text or validated JSON, no tools, complete, `COMMITTED` accounting) in the protected store. It needs every live setting plus `ZEROCOST_RECORDING_CONSENT=true` and protected storage. Completion text can be sensitive even when encrypted: record only workloads you are authorized to keep. Responses carry `X-ZeroCost-Recording: recorded` or `not_recorded` with a reason.
+
+`ZEROCOST_EXECUTION_MODE=replay` serves those exact recordings offline for the aliases listed in `ZEROCOST_REPLAY_ALIASES` (JSON list), with no provider key, quota or network. Responses carry `X-ZeroCost-Synthetic: replay` and `usage: null`; a changed request is a 404 `replay_not_found`. Replay is not a cache. Offline demonstration (synthetic, in-process):
+
+```sh
+env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/record_replay_offline.py
+```
+
+See [ARCHITECTURE](docs/ARCHITECTURE.md#m073-secure-record-and-offline-replay) and [SECURITY](docs/SECURITY.md#m073-record-and-replay-threat-model).
 
 `sh scripts/validate_docker.sh` reproducibly validates the image offline with synthetic data ([details](docs/TESTING.md#m06-v-operational-validation)). Tests block socket connections and DNS and use injected fake providers or HTTP mock transports; they require no credentials. Compose binds localhost only. Building requires the base images and locked packages. The gateway image runs as a non-root user.
 
 ## Scope and license
 
-The registry is startup-loaded. Hot reload, cache and record/replay are not implemented; REPLAY and RECORD return 501 `execution_mode_unavailable`. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.
+The registry is startup-loaded. Hot reload and the exact cache are not implemented; RECORD and REPLAY are described above. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.
 
 Licensed under the [Apache License, Version 2.0](LICENSE). Copyright 2026 Arnaudtav42; see [NOTICE](NOTICE). Third-party dependencies keep their own licenses.

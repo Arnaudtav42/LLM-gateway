@@ -1,10 +1,12 @@
 """Typed configuration; all live settings are disabled or empty by default."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ReplayAlias = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,128}$")]
 
 
 class Settings(BaseSettings):
@@ -69,3 +71,9 @@ class Settings(BaseSettings):
     storage_recording_retention_seconds: int = Field(default=604800, ge=3600, le=2592000)
     storage_max_entry_bytes: int = Field(default=262144, ge=1024, le=1048576)
     storage_budget_bytes: int = Field(default=104857600, ge=1048576, le=1073741824)
+    # M07.3 RECORD: explicit operator consent to persist eligible completion text. It is
+    # never granted by a request. Refused outside record mode.
+    recording_consent: bool = False
+    # M07.3 REPLAY: explicit offline authorization of public aliases (requested and
+    # response aliases), independent of live evidence. Refused outside replay mode.
+    replay_aliases: tuple[ReplayAlias, ...] = Field(default=(), max_length=64)

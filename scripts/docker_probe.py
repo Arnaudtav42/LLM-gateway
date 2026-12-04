@@ -367,6 +367,90 @@ def service():
     return instance, fake
 
 
+def record_replay():
+    """M07.3: RECORD through the fake provider, then a fresh offline REPLAY service.
+
+    Everything lives on tmpfs (a separate quota database too), so the volume checks of the
+    later steps are unaffected. Synthetic key, bearer, registry and provider only.
+    """
+    from pydantic import SecretStr
+
+    from zerocost_gateway.core.service import CompletionService, build_service
+    from zerocost_gateway.domain.contracts import CompletionRequest
+    from zerocost_gateway.domain.errors import ReplayNotFoundError
+    from zerocost_gateway.providers.fake import FakeProvider
+    from zerocost_gateway.settings import Settings
+    from zerocost_gateway.storage.config import open_protected_store
+    from zerocost_gateway.storage.crypto import generate_master_key
+
+    marker, bearer = "SYNTHETIC-DOCKER-RECORDED-TEXT", "synthetic-in-process-key"
+    common = {
+        "_env_file": None,
+        "gateway_api_key": SecretStr(bearer),
+        "storage_enabled": True,
+        "storage_database": "/tmp/zcgw-record/protected.sqlite3",
+        "storage_key": SecretStr(generate_master_key()),
+    }
+    recorder = Settings(
+        execution_mode="record",
+        live_inference_enabled=True,
+        recording_consent=True,
+        quota_database="/tmp/zcgw-record-quotas.sqlite3",
+        **common,
+    )
+    fake = FakeProvider(marker)
+    instance = CompletionService(
+        recorder,
+        None,
+        lambda _: "synthetic-provider-credential",
+        synthetic_registry(),
+        lambda target, model: fake,
+        store=open_protected_store(recorder),
+    )
+    request = CompletionRequest(
+        model=ALIAS, messages=[{"role": "user", "content": "synthetic record"}], max_tokens=4
+    )
+    headers = {}
+    asyncio.run(
+        instance.complete(
+            request, storage_principal=instance.storage_principal(bearer), response_headers=headers
+        )
+    )
+    if fake.calls != 1 or headers.get("X-ZeroCost-Recording") != "recorded":
+        fail("RECORD did not record exactly one live execution")
+    replayer = Settings(
+        execution_mode="replay",
+        replay_aliases=(ALIAS,),
+        quota_database="/tmp/zcgw-replay-quotas.sqlite3",
+        **common,
+    )
+    replay = build_service(replayer)
+    principal = replay.storage_principal(bearer)
+    response = asyncio.run(replay.complete(request, storage_principal=principal))
+    if (
+        response["choices"][0]["message"]["content"] != marker
+        or response["usage"] is not None
+        or response["system_fingerprint"] != "zerocost-replay-v1"
+        or response["model"] != ALIAS
+    ):
+        fail("REPLAY did not return the recorded response")
+    miss = request.model_copy(update={"max_tokens": 5})
+    try:
+        asyncio.run(replay.complete(miss, storage_principal=principal))
+        fail("a modified request was replayed")
+    except ReplayNotFoundError:
+        pass
+    if fake.calls != 1 or os.path.exists(replayer.quota_database):
+        fail("REPLAY reached the provider or the quota database")
+    with open(recorder.storage_database, "rb") as handle:
+        if marker.encode() in handle.read():
+            fail("recorded text is stored in plaintext")
+    print(
+        "record_replay: one recorded live execution; replay served it offline with usage=null, "
+        "zero provider calls and no quota database; modified request missed"
+    )
+
+
 def complete(instance):
     from zerocost_gateway.domain.contracts import CompletionRequest
 
@@ -462,9 +546,11 @@ if __name__ == "__main__":
         mock(sys.argv[2])
     elif command == "storage":
         storage()
+    elif command == "record_replay":
+        record_replay()
     elif command == "reserve":
         reserve()
     elif command == "verify" and len(sys.argv) == 3:
         verify(sys.argv[2])
     else:
-        fail("usage: runtime <key> | mock <key> | storage | reserve | verify <id>")
+        fail("usage: runtime <key> | mock <key> | storage | record_replay | reserve | verify <id>")
