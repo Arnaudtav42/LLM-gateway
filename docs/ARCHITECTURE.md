@@ -190,3 +190,149 @@ There are no other non-standard body fields, so the OpenAI SDK and LangChain par
 ### Not implemented in M07.1
 
 RECORD, REPLAY, exact or semantic cache, persistent request or response storage, encryption, and synthetic streaming. The storage decisions recorded in the [roadmap](ROADMAP.md#m07---cache-record-replay--mock) apply to M07.2 and later.
+
+## M07.2 protected storage foundation
+
+`src/zerocost_gateway/storage/` provides storage primitives for the future RECORD, REPLAY (M07.3) and exact cache (M07.4) features. **It is not wired into the completion path:** no request reads or writes it, and recording, replay and caching are not gateway features yet. It is disabled by default (`ZEROCOST_STORAGE_ENABLED=false`). When disabled, no key is required, nothing is created, and MOCK and LIVE are unchanged.
+
+| Module | Responsibility |
+| --- | --- |
+| `crypto.py` | Master-key parsing, HKDF subkeys, the key verifier, per-database AES-256-GCM keys, principals, keyed fingerprints, the envelope |
+| `payload.py` | The typed payload contract `StoredCompletion` v1 |
+| `files.py` | Path, symlink, ownership and permission checks (POSIX) |
+| `repository.py` | `ProtectedStore`: the dedicated SQLite database, schema v2, key binding, transactional operations |
+| `config.py` | Startup validation (`build_service`) and `open_protected_store` |
+| `errors.py` | Sanitized storage errors |
+| `keygen.py` | `python -m zerocost_gateway.storage.keygen` |
+
+### Keys and derivation
+
+- **Master key:** `ZEROCOST_STORAGE_KEY` holds `zgk1_` followed by unpadded base64url of 32–64 random bytes. Parsing is strict: canonical encoding only, the length is checked, and obviously repetitive material is refused.
+- **What the gateway never does with it:** generate it, derive it from a password or the gateway key, store it in SQLite, or print it. It is a `SecretStr`, and errors never include it.
+- **Subkeys:** HKDF-SHA256 (salt `zerocost-protected-storage-v1`) derives separate 256-bit subkeys, each with its own `info` label:
+  - an AEAD root, from which each database gets its own AES-256-GCM key (below);
+  - key verification;
+  - principal;
+  - one fingerprint key per category (`recording`, `exact_cache`);
+  - a non-secret 64-bit `key_id`, which is stored with each entry.
+
+  The HKDF `info` is the length-prefixed encoding of `zerocost-storage`, the purpose label and an optional context, so labels and contexts cannot run together.
+- **Per-database key:** a new database gets a random 128-bit `database_id` (`os.urandom`). Its AES-256-GCM key is `HKDF(AEAD root, "aead/aes-256-gcm/v1", database_id)`. Two databases sharing one master key therefore never share an encryption key, a nonce space or an encryption budget, and a row copied from one into the other fails authentication.
+- **Key binding:** the database stores `database_id`, `key_id` and `HMAC-SHA256(key-check subkey, "zerocost-storage-key-check" ‖ 1 ‖ database_id)`, written in the same transaction as the schema. Opening checks the HMAC in constant time. Under another master key the store raises `StorageKeyError("key_mismatch")` before any entry is read, written or cleaned up, so no store object exists. The `key_id` alone is not trusted: forging it cannot make another key acceptable. The master key, and anything from which it could be recovered, is never stored. A missing or damaged binding row is refused (`unsupported_schema` or `key_mismatch`) and never recreated.
+- **Every transaction re-checks the binding.** If the file at the path was replaced while the store was open, by a database under another key (`key_mismatch`) or another database under the same key (`database_substituted`), the operation is refused.
+
+### Key changes and principal stability
+
+- **Principals are stable across restarts.** A principal depends only on the storage master key and the authenticated gateway bearer, not on the process, the client or the time. Restarting with the same two keys gives the same principals and fingerprints.
+- **Changing the gateway authentication key** (`ZEROCOST_API_KEY`): clients using the new key map to a new principal. The new principal cannot read, delete, or overwrite entries of the old principal, even when it holds an old fingerprint (`StorageEntryNotFound`). The old entries stay encrypted and unreachable until their retention expires and `cleanup()` removes them. There is no principal migration. Reverting to the old gateway key makes them reachable again until they expire.
+- **Changing the storage master key** (`ZEROCOST_STORAGE_KEY`): the existing database refuses to open (`key_mismatch`) and the gateway fails at storage open. Nothing is erased, overwritten or re-keyed, and no new key namespace is created in that file. Restoring the original key restores access. To start over, the operator must stop the gateway and move or delete the old database deliberately. Rotation and re-encryption are deferred.
+- **Applications sharing one gateway key are one principal.** The store does not isolate them from each other; see [SECURITY](SECURITY.md#m06-v-shared-gateway-key-trust-boundary).
+
+### Envelope (format 1)
+
+- **Cipher:** AES-256-GCM with a 96-bit nonce from `os.urandom` for every encryption. The 128-bit tag is appended to the ciphertext.
+- **Associated data:** every security-relevant field of the row, in a length-prefixed encoding with the domain label `zerocost-envelope`:
+  - format version and `key_id`;
+  - entry ID, category and principal digest;
+  - fingerprint version and fingerprint;
+  - alias, `created` and `expires`;
+  - payload version.
+
+  Changing any of these, or moving a nonce and ciphertext to another row, fails authentication.
+- **Failures:** decryption is all-or-nothing, and any failure raises `StorageIntegrityError`. An unknown envelope or payload version raises `StorageFormatError`, and nothing ever falls back to plaintext.
+- **Encryption budget:** see the next section.
+
+### Encryption lifetime and random nonces
+
+The `cryptography` documentation requires that an AES-GCM nonce never be reused with the same key. NIST SP 800-38D §8.3 limits random 96-bit nonces to 2³² encryptions per key. The store caps each database key at `MAX_ENCRYPTIONS_PER_KEY` = 2³¹.
+
+- **What is guaranteed:** at most 2³¹ encryptions under one database key, as long as the database file is the only copy in use (see below). Nonces are random, so their uniqueness is **probabilistic, not deterministic**: no nonce registry or counter-based nonce is used. The probability of any collision after *n* encryptions is at most about n²/2⁹⁷: about 2⁻³⁵ at the cap, and about 2⁻⁵⁷ after a million writes.
+- **How the counter is enforced:** before every encryption, `put` runs its own `BEGIN IMMEDIATE` transaction. It increments the persistent `key_usage` counter in the database and refuses at the cap (`nonce_budget`). The counter commits before sealing, so:
+  - **restarts and multiple processes:** the counter is in the database file, not in memory;
+  - **concurrent writers:** `BEGIN IMMEDIATE` serializes the increments (tested with 6 writer threads, each with its own store instance);
+  - **failed writes:** a write that fails after sealing (conflict, budget, database error) still counted its encryption, so the counter can over-count but never under-count;
+  - **deleted or expired entries:** deletion and cleanup never decrease the counter;
+  - **multiple databases sharing one master key:** each has its own key and its own counter (per-database keys above).
+- **Limits of the guarantee:** a counter in a file cannot see other copies. Restoring an older backup, or running two copies of one database file (same `database_id`, same key), resets or forks the counter, and both copies can then encrypt under the same key. Operators must not run a restored copy alongside the original, and must not restore a backup taken long before the counter approached the cap. Someone with write access to the file can also lower the counter. When the cap is reached, writes are refused; rotation is deferred.
+
+### Principals and fingerprints
+
+- **Principal:** a principal is `HMAC-SHA256(principal subkey, "zerocost-principal-v1" ‖ bearer)`. It comes from `principal_for_authenticated_bearer` and must be called only with a bearer that `main.authenticate` has already verified. The raw gateway key is never stored, and no principal is taken from bodies, prompts, headers, tool arguments or provider metadata.
+- **Trust domain:** the gateway has one shared key, so all its clients are one principal and one trust domain. The store still enforces principal-bound reads, writes and deletes, and tests use several synthetic principals.
+- **Fingerprint:** `HMAC-SHA256(category subkey, "zerocost-fingerprint" ‖ version ‖ category ‖ principal ‖ canonical bytes)`. The input must be `bytes` (a `str` is refused as an ambiguous encoding), non-empty and at most 1 MiB. Categories use separate keys and are part of the message.
+- **No normalization yet:** request normalization is not defined here. The exact cache-key definition belongs to M07.4.
+
+### Payload contract (v1)
+
+`StoredCompletion` is strict and rejects unknown fields. It holds:
+
+- `version`;
+- `content`: string or `null`;
+- `finish_reason`: `stop`, `length` or `content_filter`;
+- optional `usage`.
+
+It has no field for tool calls, provider metadata, Gemini thought signatures, credentials, gateway secrets, headers or prompts. It does not make arbitrary content safe: M07.3 must decide which completions may be stored.
+
+### Schema (SQLite, `user_version` 2, `application_id` 0x5A435053)
+
+| Table | Contents |
+| --- | --- |
+| `entries` (STRICT) | `id` (random 128-bit hex), `principal` (32-byte digest), `category`, `fingerprint_version`, `fingerprint` (32 bytes), `alias`, `created`, `expires`, `format`, `payload_version`, `key_id`, `nonce`, `ciphertext` (with tag), `size`; unique `(principal, category, fingerprint)` |
+| `store_meta` (STRICT, one row) | `database_id` (16 random bytes), `key_id`, `key_verifier` (32-byte HMAC) |
+| `key_usage` (STRICT) | `key_id`, `encryptions` (persistent per-database encryption counter) |
+
+- **Plaintext columns:** aliases, timestamps, categories and key identifiers are stored in plaintext and authenticated. `size` is plaintext but **not** authenticated: it is accounting data for the logical budget, recomputed from nonce and ciphertext lengths on insert, and never used to read or decrypt. Someone with write access could change it to distort the budget, not the content.
+- **Initialization:** creating the schema, the key binding and setting `application_id` and `user_version` happen in one transaction.
+- **Refused databases:** a foreign database (for example a quota database), a newer schema, the unreleased v1 development schema (no key binding), a missing binding or a failed `quick_check` is refused, never reset or migrated.
+
+### Operations, limits and retention
+
+- **API:** `put`, `get`, `delete`, `cleanup` and `stats`. `put` refuses a live duplicate (`StorageConflictError`) and replaces an expired one.
+- **Transactions:** every transaction first re-verifies the key binding. `put` uses two `BEGIN IMMEDIATE` transactions with a bounded busy wait (3 s): the first reserves one encryption in the counter; after sealing, the second prunes expired rows, checks for duplicates and the global logical budget, and inserts the row.
+- **Time:** expiry uses the system clock. A clock set backwards extends entry lifetimes until it catches up; a clock set forwards expires them early. Neither exposes another principal's data.
+- **Budget behaviour:** when the budget is exhausted, writes are refused (`StorageBudgetExhausted`). Unexpired entries are never evicted, and quota data is never touched.
+
+| Setting | Default | Bounds |
+| --- | --- | --- |
+| `ZEROCOST_STORAGE_CACHE_TTL_SECONDS` | 3600 | 60–86400 |
+| `ZEROCOST_STORAGE_RECORDING_RETENTION_SECONDS` | 604800 | 3600–2592000 |
+| `ZEROCOST_STORAGE_MAX_ENTRY_BYTES` (plaintext payload) | 262144 | 1024–1048576 |
+| `ZEROCOST_STORAGE_BUDGET_BYTES` (logical) | 104857600 | 1 MiB–1 GiB |
+
+**Logical usage** is the stored nonce, ciphertext and tag. Row metadata, indexes, SQLite pages, the freelist, the WAL and filesystem overhead are not counted, so the files can be larger than the budget. Deleted space is reused but not returned to the filesystem. Operators may run `VACUUM` and a WAL checkpoint while the gateway is stopped; see SECURITY.
+
+### Filesystem
+
+`ZEROCOST_STORAGE_DATABASE` must meet all of these:
+
+- an absolute, canonical path ending in `.sqlite3`, with no symlink anywhere;
+- different from the quota database and its sidecars.
+
+Ownership and permissions:
+
+- **Directory:** a real directory owned by the gateway user, with no group or other access. Only the final directory is created (0700), and only if it is missing.
+- **Database:** created with `O_EXCL | O_NOFOLLOW` at mode 0600.
+- **Existing files:** the database and the `-wal`, `-shm` and `-journal` sidecars must be regular files, owned by the gateway user, and 0600 or stricter. They are checked before every connection.
+- **Ancestors:** every parent directory must be a real directory owned by root or the gateway user, and must not be writable by group or others unless the sticky bit is set (like `/tmp`). Otherwise another local user could rename or replace the storage directory.
+- **Sidecars:** SQLite creates `-wal` and `-shm` itself, using the database file's mode (0600). The check after initialization, and before every connection, refuses them if that does not hold.
+
+**Trust assumptions.** These checks assume that the gateway's operating-system account, root and the parent directories are trusted. They are not race-free: between a check (`lstat`) and SQLite opening the file, a process with write access to the directory could swap it. Only root or the gateway user can do that in an accepted layout, and both can read the files and the key anyway. They do not protect backups, snapshots or copies.
+
+Anything else is refused and never repaired. Only POSIX is supported. Paths are never derived from requests, and entry identifiers are random hex that is never used in a path.
+
+### Failure semantics
+
+| Error | HTTP-style status (for future use) | When |
+| --- | --- | --- |
+| `StorageDisabledError` | 503 | Store opened while disabled |
+| `StorageKeyError` | 503 | Missing, invalid or weak key; database bound to another key (`key_mismatch`); principal or fingerprint from another key |
+| `StorageEntryNotFound` | 404 | No entry, **including another principal's entry** (indistinguishable) |
+| `StorageEntryExpired` | 404 | This principal's entry is past `expires` |
+| `StorageConflictError` | 409 | A live entry already exists |
+| `StorageIntegrityError` | 503 | Authentication failure (wrong key, tampering, swapped data) |
+| `StorageFormatError` | 400 | Unsupported envelope or payload version, bad category, alias, principal or fingerprint input |
+| `StoragePayloadTooLarge` | 413 | Plaintext payload over the entry limit |
+| `StorageBudgetExhausted` | 507 | Logical budget would be exceeded |
+| `StorageUnavailableError` | 503 | Database error, unsafe path or permissions, collision, foreign database, unsupported schema, integrity check, platform, encryption budget (`nonce_budget`), database replaced while open (`database_substituted`) |
+
+Messages are fixed, and no storage code logs. Nothing falls back to MOCK, LIVE or plaintext.

@@ -67,3 +67,36 @@ Mock responses never echo prompts or tool results; they carry `X-ZeroCost-Synthe
 The alias prefix `mock-` (any case) is reserved for synthetic scenarios. Live registries and the legacy alias may not use it; the configuration is refused with a sanitized error and never renamed. A reserved alias never reaches a live provider, because the request path and every dispatch boundary refuse it.
 
 Tests detect network access in two ways: the suite blocks sockets, and a fresh-interpreter test uses an audit hook. The Docker validation runs the default MOCK image with `--network none`. M07.1 stores no prompt or response; recording, replay and cache storage controls come later (see [ARCHITECTURE](ARCHITECTURE.md#m071-execution-modes-and-deterministic-mock)).
+
+## M07.2 protected storage threat model
+
+M07.2 adds storage primitives only. Nothing records, replays or caches requests, and the subsystem is disabled by default. Design: [ARCHITECTURE](ARCHITECTURE.md#m072-protected-storage-foundation).
+
+| Threat | Control |
+| --- | --- |
+| Theft of the SQLite database alone | Payloads are AES-256-GCM encrypted under a key that is never stored in the database. Principals and fingerprints are keyed HMACs, so a stolen database cannot be used to test guessed prompts or gateway keys without the master key. |
+| Accidental plaintext disclosure | No plaintext column or staging table, and no storage logging. Tests scan the database, WAL and SHM for synthetic markers. |
+| Cross-principal retrieval | Every operation is filtered by the principal digest. Another principal's entry is reported exactly like a missing one. |
+| Tampering and ciphertext substitution | All security-relevant row fields are associated data. Changed bytes, tags, metadata or swapped ciphertext fail authentication. |
+| Cache-key manipulation | Fingerprints are keyed, principal-bound, category-separated and version-tagged, and accept only bounded byte input. |
+| Unbounded growth | Entry size limit, transactional global logical budget, TTL and retention, cleanup. |
+| Malformed or oversized content | Strict versioned envelope and typed payload. Size is checked before encryption, and decoded payloads are revalidated. |
+| Wrong or missing key | Startup fails closed when storage is enabled. The database is bound to its master key by an HMAC verifier: another key is refused before any read, write or cleanup, and nothing is erased, overwritten or re-keyed. |
+| Database substitution | Every transaction re-checks the binding and the random database identifier; a file replaced while the store is open is refused. |
+| Nonce reuse | Each database has its own AES-256-GCM key. A persistent counter, reserved before every encryption, caps each key at 2³¹ encryptions. Nonce uniqueness is probabilistic (random nonces), not guaranteed. |
+| Unsafe filesystem paths | Canonical absolute paths, no symlinks, owner-only files, sidecar checks, trusted-ancestor checks, quota-path collision refusal, foreign-database refusal. |
+| Concurrency | `BEGIN IMMEDIATE` transactions with bounded waits. Tests use concurrent writers against a small budget and check the encryption counter. |
+
+**Known limitations (no stronger claims are made):**
+
+- A compromised running gateway, or anyone able to read its memory or environment, can obtain the key and plaintext. Python cannot guarantee that keys are erased from memory.
+- Anyone who obtains the master key can decrypt every entry sealed under it, together with the database.
+- Encryption does not replace authorization. All clients sharing the single gateway key are one principal, and the store does not separate applications that share that key.
+- Deleting entries, `cleanup()` and `VACUUM` do not guarantee secure erasure from SSDs, filesystem snapshots, backups or freed SQLite pages.
+- Visible metadata can leak limited information: aliases, categories, timestamps, sizes, row counts, key identifiers and access patterns.
+- Authenticated encryption does not stop rollback to an older copy of the database, or the deletion of rows by someone with write access to the file.
+- Permission checks reduce accidental exposure. They assume a trusted operating-system account and trusted parent directories, and they are not race-free (check, then open). They cannot stop root or other processes running as the same user, and non-POSIX platforms are refused.
+- The encryption counter lives in the database. A restored backup or a second copy of the same database file resets or forks it; see [ARCHITECTURE](ARCHITECTURE.md#encryption-lifetime-and-random-nonces).
+- Changing the gateway key gives clients a new principal with no access to the old entries. Changing the storage key makes the database refuse to open until the original key is restored. Key rotation is not implemented.
+- The `size` column is accounting data and is not authenticated; altering it can distort the logical budget, not the stored content. Expiry trusts the system clock.
+- The `cryptography` wheels bundle their own OpenSSL (4.1.1 in the locked 51.0.1 wheels), separate from the reviewed system OpenSSL 3.5.9. See [DEPENDENCY_SECURITY_REVIEW](DEPENDENCY_SECURITY_REVIEW.md).

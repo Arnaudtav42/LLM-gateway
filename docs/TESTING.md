@@ -66,3 +66,24 @@ M06.1 adds `tests/integration/test_gemini_continuation.py` and `tests/unit/test_
 - 400 for streaming and 401 without a key;
 - the synthetic header;
 - no quota database created.
+
+## M07.2 protected storage tests
+
+- **`tests/unit/test_storage_crypto.py`** (48 tests):
+  - key generation, the keygen command, strict parsing and its refusals (missing, encoding, padding, prefix, whitespace, length, non-canonical, weak);
+  - no key material in repr, errors or logs;
+  - the envelope round trip with fresh nonces;
+  - wrong key, modified ciphertext, tag or nonce, truncation, every bound metadata field, and an unsupported envelope version;
+  - per-database encryption keys (a ciphertext from one database fails in another under the same master key) and the keyed, database-bound key verifier;
+  - keyed principals and fingerprints, unambiguous framing, and refusal of ambiguous or oversized input.
+- **`tests/integration/test_protected_storage.py`** (76 tests, synthetic data only):
+  - **protection and restart:** round trip and restart; no plaintext, bearer, canonical input or key in the database, WAL or SHM; tampered rows, swapped ciphertext and unsupported row formats rejected;
+  - **isolation:** principals cannot read or delete each other's entries (indistinguishable from missing); recording and cache namespaces are separate; conflict and expired replacement;
+  - **keys:** fail closed on missing or invalid keys at startup; nothing created when disabled; a wrong master key is refused before any entry is read, written or cleaned up, with entries, binding and counter unchanged; a forged `key_id` or verifier and a missing binding are refused; a file replaced while open (other key or same-key twin) is refused in every operation; a changed gateway key gets a new principal without access to old entries; principals are stable across restarts;
+  - **encryption lifetime:** independent keys and counters for databases sharing a master key; the counter persists across restarts and store instances, never decreases on cleanup, counts failed writes, and is exact under concurrent writers;
+  - **retention and bounds:** expiry, cleanup and per-category retention; the entry limit; the budget without eviction; concurrent writers within the budget; no partial record after a failed write; the encryption cap;
+  - **inputs:** alias validation, including the reserved `mock-` prefix; the narrow payload contract; sanitized stats;
+  - **filesystem:** owner-only files and sidecars; unsafe paths; symlinks never followed; permissions refused rather than repaired; group- or world-writable ancestors refused unless sticky; quota collisions and foreign quota databases refused; newer schemas and the unbound v1 development schema refused without reset;
+  - **database failures:** atomic initialization failure; no plaintext fallback on database errors;
+  - **unchanged behaviour:** MOCK, REPLAY, RECORD and LIVE with storage enabled; no quota or provider access; storage files and keys Git-ignored.
+- **Docker:** `scripts/validate_docker.sh` step 7/9 runs the storage primitives inside the `--network none` production container on tmpfs, with a synthetic key. It checks the round trip, principal isolation, the absence of plaintext, owner-only files, tamper rejection and refusal of a wrong key with entries unchanged, and reports the `cryptography`, OpenSSL and SQLite versions.

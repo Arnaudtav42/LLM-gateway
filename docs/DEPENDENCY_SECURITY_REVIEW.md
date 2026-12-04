@@ -1,5 +1,25 @@
 # Dependency security review — 2026-12-01
 
+## M07.2 dependency addition — 2026-12-04
+
+- **Added:** `cryptography>=51.0.1,<52`, locked at 51.0.1, with its dependencies `cffi` 2.1.1 and `pycparser` 3.12. It is the maintained Python Cryptographic Authority library, which M07.2 uses for AES-256-GCM, HKDF-SHA256 and HMAC. No other locked package changed.
+- **Licences:** `cryptography` is Apache-2.0 OR BSD-3-Clause, `cffi` is MIT-0 and `pycparser` is BSD-3-Clause. All are compatible with the project's Apache-2.0 licence.
+- **How it was installed:** `uv lock` ran in `ghcr.io/astral-sh/uv:0.9.26-python3.12-bookworm-slim`, the same uv version as the Dockerfile, and `uv lock --check` passed. The three wheels were installed into `.venv-local` from the hash-pinned export, with `pip --require-hashes --no-deps --only-binary=:all:`. Installing offline needs these wheels pre-fetched; the Docker build fetches them through `uv sync --locked`.
+- **Bundled OpenSSL:** the `cryptography` wheels bundle their own OpenSSL, reported as `OpenSSL 4.1.1 1 Dec 2026` on macOS and in the Linux image. It is separate from the reviewed system OpenSSL 3.5.9 that Python's `ssl` uses. Advisories for the bundled copy are published by `cryptography` (GHSA) and by OpenSSL, so monitor both.
+- **Vulnerability check (2026-12-04):** the OSV batch API returned zero matches for `cryptography` 51.0.1, `cffi` 2.1.1 and `pycparser` 3.12. A control query for `cryptography` 3.3.1 returned 22 matches, which confirms that detection works.
+
+  This is **not** an audit of the wheels' native code or the bundled OpenSSL, nor a malware review. No `pip-audit` or container image scanner was run, because none is installed. The Debian findings above were not re-scanned for the rebuilt image.
+- **Versions in use (re-checked at the M07.2 security review, 2026-12-04):**
+
+  | Component | Local `.venv-local` | Production image |
+  | --- | --- | --- |
+  | `cryptography` (locked) | 51.0.1 | 51.0.1 |
+  | OpenSSL bundled in `cryptography` (AES-GCM, HKDF, HMAC for storage) | 4.1.1 | 4.1.1 |
+  | System OpenSSL used by Python's `ssl` (provider TLS) | 3.5.9 | Debian `3.5.9-1~deb13u1` |
+  | SQLite | 3.54.1 | 3.46.1 |
+
+  Locked versions were not changed by the review. The outstanding dependency and container audits are M09 requirements; see [ROADMAP](ROADMAP.md#m09---release-candidate--security-audit).
+
 ## M06 dependency update — 2026-12-02
 
 M06 promotes `jsonschema` 4.26.0, already present transitively, to an explicit runtime dependency for bounded structured-output validation. The separate optional examples group pins `langchain-openai` 1.8.5; its locked `langchain-core` is 1.8.5. LangChain is not installed into the production image by the `--no-dev` build. An OSV `querybatch` check on 2026-12-02 covered 87 locked PyPI package/version entries and returned no matches at that time. A clean advisory result is not proof of security. The example disables LangSmith tracing; client applications should review their own telemetry and must not deserialize untrusted LangChain objects. Earlier OS/base-image findings and residual risks in this document remain relevant.

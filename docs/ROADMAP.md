@@ -88,7 +88,13 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 - **Release scope (architectural decision, 2026-12-04):** MOCK, fully offline; REPLAY, from trusted recordings only; RECORD, an authorized LIVE request with controlled persistence; LIVE, unchanged from M06. An exact cache is a later opt-in. Deferred: semantic cache, stream replay, and recording or caching of tool calls.
 - **Storage decisions for later sub-milestones (recorded, not implemented):** a dedicated SQLite database separate from quota accounting; authenticated encryption with explicit key management; no plaintext prompt persistence; no Gemini thought-signature persistence; identities bound to the gateway principal, with no cross-principal sharing; cache TTL 1 hour; recording retention 7 days; storage budget 100 MiB; persistent recording disabled by default.
 - **M07.1 (Execution Modes & Deterministic Mock): VALIDATED (owner decision, 2026-12-04; owner-operated offline OpenAI SDK and LangChain smoke tests passed).** MOCK is the default and fully synthetic, with eight fixed scenario aliases. REPLAY and RECORD refuse every request with `execution_mode_unavailable`. LIVE is unchanged. Contradictory offline configurations are refused at startup. Offline tests and the Docker validation (network disabled) pass. See [M07_1_VALIDATION_REPORT](milestones/M07_1_VALIDATION_REPORT.md).
-- **Sub-milestone order (approved by the owner, 2026-12-04):** M07.1 Execution Modes & Deterministic Mock; M07.2 Protected Storage; M07.3 Record & Replay; M07.4 Exact Cache. M07.2–M07.4 are planned and not started; each needs explicit owner authorization.
+- **M07.2 (Protected Storage): VALIDATED (owner decision, 2026-12-04, within the documented local trusted-host threat model; owner-operated macOS storage smoke passed).**
+  - Implemented: a dedicated encrypted, principal-bound SQLite store with typed payloads, retention, a logical budget and filesystem checks.
+  - Disabled by default, and not wired into requests: recording, replay and caching are still not gateway features.
+  - New runtime dependency: `cryptography`.
+  - Targeted security review (2026-12-04): each database is bound to its master key by an HMAC verifier and has its own AES-256-GCM key; the encryption counter is reserved before every encryption; parent directories must be trusted. Key rotation stays deferred.
+  - See [M07_2_VALIDATION_REPORT](milestones/M07_2_VALIDATION_REPORT.md).
+- **Sub-milestone order (approved by the owner, 2026-12-04):** M07.1 Execution Modes & Deterministic Mock; M07.2 Protected Storage; M07.3 Record & Replay; M07.4 Exact Cache. M07.3 is authorized (2026-12-04); M07.4 is planned and not started and needs explicit owner authorization.
 - **Accepted M07.1 behaviours (owner review, 2026-12-04):**
   - Offline modes strictly refuse stale live environment settings at startup.
   - MOCK runs through the separate `uvicorn zerocost_gateway.main:app` launcher.
@@ -108,6 +114,16 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 - **Status:** TODO
 - **Objective:** Prepare a reviewed release candidate.
 - **Scope:** Security audit, documentation, packaging and opt-in smoke procedures.
+- **Outstanding audit requirements (recorded at the M07.2 review, 2026-12-04):**
+  - run a Python dependency audit (for example `pip-audit` against the locked requirements), which was not available during M07.2;
+  - scan the rebuilt production image (OS packages and Python wheels); the Debian findings were not re-scanned after `cryptography` was added;
+  - review advisories for the OpenSSL bundled in the `cryptography` wheels (4.1.1 at M07.2) separately from the system OpenSSL used by Python's `ssl` (3.5.9 locally);
+  - record the exact tool versions, databases and dates, and do not report a tool that did not run.
+- **Risks accepted at M07.2 validation and retained for this audit (2026-12-04; not eliminated):**
+  - unauthenticated logical `size` metadata and its possible effect on storage-budget enforcement;
+  - encryption-lifetime limits under restored or concurrently used database copies;
+  - filesystem races and trusted-host assumptions;
+  - the bundled-OpenSSL advisory review, `pip-audit` and the container re-scan listed above.
 - **Dependencies:** M08
 - **Deliverables:** Audit results and release candidate.
 - **Acceptance criteria:** Critical findings resolved; owner reviews release and license; live smoke only opt-in.

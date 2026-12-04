@@ -133,6 +133,75 @@ def mock(gateway_key):
     print("stream=400, auth=401, synthetic header, no quota database, network none")
 
 
+def storage():
+    """M07.2: protected storage primitives in the image, on tmpfs, with a synthetic key."""
+    import stat as stat_module
+
+    from cryptography import __version__ as crypto_version
+    from cryptography.hazmat.backends.openssl import backend
+
+    from zerocost_gateway.storage.crypto import StorageKeys, generate_master_key, parse_master_key
+    from zerocost_gateway.storage.errors import (
+        StorageEntryNotFound,
+        StorageIntegrityError,
+        StorageKeyError,
+    )
+    from zerocost_gateway.storage.payload import StoredCompletion
+    from zerocost_gateway.storage.repository import ProtectedStore
+
+    marker = "SYNTHETIC-DOCKER-STORAGE-MARKER"
+    path = "/tmp/zcgw-storage/protected.sqlite3"
+    keys = StorageKeys(parse_master_key(generate_master_key()))
+    store = ProtectedStore(path, keys)
+    holder = sqlite3.connect(path)
+    holder.execute("SELECT count(*) FROM entries").fetchall()
+    alpha = keys.principal_for_authenticated_bearer("synthetic-docker-alpha")
+    bravo = keys.principal_for_authenticated_bearer("synthetic-docker-bravo")
+    fingerprint = keys.fingerprint(alpha, "exact_cache", b"synthetic-docker-canonical")
+    payload = StoredCompletion(content=marker, finish_reason="stop")
+    store.put(alpha, "exact_cache", fingerprint, "docker-validation", payload)
+    if store.get(alpha, "exact_cache", fingerprint) != ("docker-validation", payload):
+        fail("protected storage round trip")
+    try:
+        store.get(bravo, "exact_cache", fingerprint)
+        fail("cross-principal read succeeded")
+    except StorageEntryNotFound:
+        pass
+    data = b"".join(
+        open(path + suffix, "rb").read()
+        for suffix in ("", "-wal", "-shm")
+        if os.path.exists(path + suffix)
+    )
+    if marker.encode() in data or b"synthetic-docker-alpha" in data:
+        fail("plaintext reached the protected storage files")
+    for suffix in ("", "-wal", "-shm"):
+        if stat_module.S_IMODE(os.stat(path + suffix).st_mode) & 0o077:
+            fail("protected storage file is not owner-only")
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE entries SET alias='tampered'")
+    try:
+        store.get(alpha, "exact_cache", fingerprint)
+        fail("tampered metadata was accepted")
+    except StorageIntegrityError:
+        pass
+    holder.close()
+    with sqlite3.connect(path) as db:
+        before = db.execute("SELECT * FROM entries").fetchall()
+    try:
+        ProtectedStore(path, StorageKeys(parse_master_key(generate_master_key())))
+        fail("a wrong storage key opened the database")
+    except StorageKeyError:
+        pass
+    with sqlite3.connect(path) as db:
+        if db.execute("SELECT * FROM entries").fetchall() != before:
+            fail("a wrong storage key changed stored entries")
+    print(
+        f"storage: cryptography={crypto_version} openssl={backend.openssl_version_text()!r} "
+        f"sqlite={sqlite3.sqlite_version} round-trip, principal isolation, no plaintext, "
+        "owner-only files, tamper rejected, wrong key refused"
+    )
+
+
 def runtime(gateway_key):
     if os.getuid() != 10001 or os.getuid() == 0:
         fail("container is not running as UID 10001")
@@ -391,9 +460,11 @@ if __name__ == "__main__":
         runtime(sys.argv[2])
     elif command == "mock" and len(sys.argv) == 3:
         mock(sys.argv[2])
+    elif command == "storage":
+        storage()
     elif command == "reserve":
         reserve()
     elif command == "verify" and len(sys.argv) == 3:
         verify(sys.argv[2])
     else:
-        fail("usage: runtime <gateway-key> | mock <gateway-key> | reserve | verify <id>")
+        fail("usage: runtime <key> | mock <key> | storage | reserve | verify <id>")

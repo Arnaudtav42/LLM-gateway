@@ -4,8 +4,8 @@
 
 ## Start of every session
 
-1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M07_1_VALIDATION_REPORT.md`; M06 history is in `M06_VALIDATION_REPORT.md`).
-   Current milestone: M07 (IN_PROGRESS). M07.1 is VALIDATED (2026-12-04); the approved order is M07.1 → M07.2 Protected Storage → M07.3 Record & Replay → M07.4 Exact Cache. Each sub-milestone needs explicit owner authorization.
+1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M07_2_VALIDATION_REPORT.md`; see also `M07_1_VALIDATION_REPORT.md` and `M06_VALIDATION_REPORT.md`).
+   Current milestone: M07 (IN_PROGRESS). M07.1 and M07.2 are VALIDATED (2026-12-04); M07.3 Record & Replay is authorized and in progress; the approved order is M07.1 → M07.2 Protected Storage → M07.3 Record & Replay → M07.4 Exact Cache. Each sub-milestone needs explicit owner authorization.
 2. Inspect the repository: `git status --short`, `git log` (the repository may still have no commits, so untracked files are real project code).
 3. Work only on the milestone the owner has explicitly authorized. Stop after it, report, and wait. Never start the next milestone and never mark a milestone VALIDATED: only the owner does.
 
@@ -18,11 +18,14 @@
 ## Credentials and live inference
 
 - Never read, print or request real secrets. Do not open `.env.local`, `.env.owner-local`, `config/*.local.yaml` or other private files; use `.env.example` and `config/*.example.yaml`.
+- Never read, generate for, or use the owner's protected storage key (`ZEROCOST_STORAGE_KEY`) or the owner's protected storage database. Tests use synthetic keys and temporary databases only.
 - Never run live inference. Live smoke tests are owner-operated only ([docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md)); document the exact command for the owner instead.
 
 ## Git
 
 - Do not commit, push, stage everything, reset, `git clean`, or do destructive checkouts without explicit owner authorization. Never delete untracked files.
+- When a commit is authorized, every mandatory check (`git diff --cached --check`, the credential scan, pytest, Ruff) must pass first. Chain them with `&&` or `set -e`, never `;`: a failing check stops staging and committing. Fix the problem, then rerun all checks.
+- Never amend, rebase or otherwise rewrite a commit that already exists (in particular the M07.1 commit `a1d571a`) unless the owner explicitly authorizes it. Fix mistakes in a new commit.
 
 ## Local checks (offline)
 

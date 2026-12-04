@@ -873,6 +873,11 @@ class CompletionService:
 
 def build_service(settings: Settings) -> CompletionService:
     validate_mode_configuration(settings)
+    # M07.2: fail closed on an enabled but misconfigured protected store. Nothing is
+    # created and nothing is wired into requests; disabled storage is a no-op.
+    from zerocost_gateway.storage.config import validate_storage_settings
+
+    validate_storage_settings(settings)
     if settings.execution_mode != "live":
         # Offline modes load no registry, quota database, provider adapter or credential.
         return CompletionService(settings, None)

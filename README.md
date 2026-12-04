@@ -93,6 +93,10 @@ ZEROCOST_GATEWAY_API_KEY=<same-value> python examples/mock_offline.py --client l
 
 Scenario aliases: `mock-text`, `mock-agent`, `mock-json`, `mock-rate-limit`, `mock-unavailable`, `mock-timeout`, `mock-invalid`, `mock-truncated`. Responses carry `X-ZeroCost-Synthetic: mock` and report `usage: null`. The prefix `mock-` is reserved: live registry and legacy aliases using it are refused at startup. Streaming is not mocked. See [execution modes](docs/ARCHITECTURE.md#m071-execution-modes-and-deterministic-mock).
 
+### Protected storage foundation (M07.2)
+
+`src/zerocost_gateway/storage/` contains encrypted, principal-bound storage primitives for future record, replay and exact-cache work. It is **disabled by default and not used by any request**: recording, replay and caching are not available yet. Generate a synthetic or test key with `python -m zerocost_gateway.storage.keygen`, and store real keys like credentials, outside the repository. See [ARCHITECTURE](docs/ARCHITECTURE.md#m072-protected-storage-foundation) and [SECURITY](docs/SECURITY.md#m072-protected-storage-threat-model).
+
 `sh scripts/validate_docker.sh` reproducibly validates the image offline with synthetic data ([details](docs/TESTING.md#m06-v-operational-validation)). Tests block socket connections and DNS and use injected fake providers or HTTP mock transports; they require no credentials. Compose binds localhost only. Building requires the base images and locked packages. The gateway image runs as a non-root user.
 
 ## Scope and license

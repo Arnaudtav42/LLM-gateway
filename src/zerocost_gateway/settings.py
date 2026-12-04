@@ -61,3 +61,11 @@ class Settings(BaseSettings):
     quota_database: str = "data/quotas.sqlite3"
     quota_scopes_verified: bool = False
     quota_estimation_margin_percent: int = Field(default=25, ge=0, le=500)
+    # M07.2 protected storage foundation: disabled by default; no key, no database.
+    storage_enabled: bool = False
+    storage_database: str | None = None
+    storage_key: SecretStr | None = None
+    storage_cache_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
+    storage_recording_retention_seconds: int = Field(default=604800, ge=3600, le=2592000)
+    storage_max_entry_bytes: int = Field(default=262144, ge=1024, le=1048576)
+    storage_budget_bytes: int = Field(default=104857600, ge=1048576, le=1073741824)

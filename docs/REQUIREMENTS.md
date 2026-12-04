@@ -76,3 +76,12 @@ M00–M06 requirements are implemented and offline tested (see the traceability 
 - **SEC-M07-02:** Gateway authentication and request limits stay mandatory offline. Clients cannot select modes or scenarios, and mock output is marked synthetic.
 - **SEC-M07-03:** The public alias prefix `mock-` is reserved for synthetic scenarios. Live configurations using it are refused, and reserved aliases never reach a live provider (`test_mock_namespace_m07.py`).
 - **Not yet implemented:** RECORD, REPLAY, exact cache, the SEC-004 recording opt-in and SEC-005 recording protection (M07.2+).
+
+## M07.2 implementation traceability (storage primitives; not integrated)
+
+- **SEC-M07-04:** Persistent payloads are encrypted with AES-256-GCM. Security-relevant metadata is authenticated, nonces are fresh, and versions are explicit. Nothing falls back to plaintext (`test_storage_crypto.py`, `test_protected_storage.py`).
+- **SEC-M07-05:** The master key is explicit, strictly validated, never generated, derived or persisted by the gateway, and absent from repr, errors and logs. Storage is disabled by default and needs no key when disabled. A database is bound to its master key by an HMAC verifier and refuses any other key before entries are touched; each database has its own AES-256-GCM key and a persistent encryption cap of 2³¹.
+- **SEC-M07-06:** Entries are bound to a principal derived from the authenticated gateway identity. Cross-principal reads and deletes are indistinguishable from missing entries.
+- **SEC-M07-07:** Entry size, logical budget, TTL and retention are enforced transactionally. Unexpired entries are never evicted, and quota data is never touched.
+- **SEC-M07-08:** Owner-only, symlink-free, dedicated database files under trusted parent directories. Quota-database collisions, foreign databases, unsupported schemas and databases substituted while open are refused without reset.
+- **SEC-004 and SEC-005:** the storage foundations exist. The recording opt-in and the integration with requests remain M07.3 and M07.4.
