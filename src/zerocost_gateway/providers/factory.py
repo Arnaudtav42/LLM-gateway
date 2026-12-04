@@ -9,7 +9,11 @@ def create_provider(target, model, timeout):
         "groq": lambda: LiteLLMProvider(model.external_model_id, timeout),
         "gemini": lambda: HTTPProvider("gemini", model.external_model_id, timeout),
         "openrouter": lambda: HTTPProvider(
-            "openrouter", model.external_model_id, timeout, target.openrouter_provider
+            "openrouter",
+            model.external_model_id,
+            timeout,
+            target.openrouter_provider,
+            reasoning_exclude=model.openrouter_reasoning == "exclude",
         ),
     }
     return builders[target.provider_id]()

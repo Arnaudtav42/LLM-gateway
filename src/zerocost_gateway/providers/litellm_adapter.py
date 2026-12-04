@@ -22,6 +22,7 @@ from zerocost_gateway.domain.errors import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
+from zerocost_gateway.providers.groq_reasoning import groq_reasoning_controls
 from zerocost_gateway.providers.rate_limits import groq_cooldown
 
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1"
@@ -54,6 +55,7 @@ class LiteLLMProvider:
                 self.raw_response = None
                 self.timed_out = False
                 self.malformed = False
+                self.malformed_reason = None
                 self.retry_after = None
                 self.cooldown = None
 
@@ -76,14 +78,15 @@ class LiteLLMProvider:
                         "tools",
                         "tool_choice",
                         "response_format",
-                    }
+                    } | set(controls)
                     if not (
                         set(safe_headers) <= allowed
                         and safe_headers.get("authorization") == f"Bearer {credential}"
                         and isinstance(payload, dict)
                         and set(payload) <= fields
                         and payload.get("model") == self_model.removeprefix("groq/")
-                        and payload.get("messages") == [m.upstream() for m in request.messages]
+                        and _canonical_messages(payload.get("messages"))
+                        == _canonical_messages([m.upstream() for m in request.messages])
                         and payload.get("max_tokens") == request.max_tokens
                         and payload.get("stream", False) is False
                         and all(
@@ -104,6 +107,11 @@ class LiteLLMProvider:
                         )
                         and payload.get("response_format")
                         == (request.response_format.upstream() if request.response_format else None)
+                        # Gateway-fixed provider controls: exactly these keys and values.
+                        and all(
+                            key in payload and payload[key] is value
+                            for key, value in controls.items()
+                        )
                     ):
                         raise ValueError
                 except (TypeError, ValueError, AttributeError):
@@ -127,8 +135,13 @@ class LiteLLMProvider:
                     result = normalize_response(self.raw_response)
                     if result.tool_calls and not request.tools:
                         raise ValueError("unexpected tool calls")
+                except ResponseShapeError as exc:
+                    self.malformed = True
+                    self.malformed_reason = (exc.reason, exc.detail)
+                    raise ValueError("Invalid upstream JSON") from None
                 except (ValueError, TypeError, KeyError, IndexError, AttributeError):
                     self.malformed = True
+                    self.malformed_reason = ("malformed_json", None)
                     raise ValueError("Invalid upstream JSON") from None
                 # LiteLLM 1.111.1 expects this optional field even when Groq omits it.
                 # The original response is retained for usage and public normalization.
@@ -181,8 +194,11 @@ class LiteLLMProvider:
             )
         if request.response_format is not None:
             kwargs["response_format"] = request.response_format.upstream()
-        handler = None
         self_model = self.provider_model
+        controls = groq_reasoning_controls("groq", self_model.removeprefix("groq/"))
+        if controls:
+            kwargs["extra_body"] = dict(controls)
+        handler = None
         try:
             async with httpx.AsyncClient(
                 transport=self.transport,
@@ -196,7 +212,8 @@ class LiteLLMProvider:
                 response = await litellm.acompletion(**kwargs)
         except Exception as exc:
             if handler is not None and handler.malformed:
-                raise ProviderResponseError() from None
+                reason, detail = handler.malformed_reason or ("unspecified", None)
+                raise ProviderResponseError(reason, 200, detail) from None
             if handler is not None and handler.timed_out:
                 raise ProviderTimeoutError() from None
             if isinstance(exc, litellm.AuthenticationError):
@@ -220,40 +237,107 @@ class LiteLLMProvider:
             raise ProviderResponseError() from None
 
 
+def _canonical_messages(messages):
+    """Treat an absent and a null ``content`` as equal only on assistant tool-call messages.
+
+    LiteLLM omits ``"content": null`` from such messages for Groq; both forms mean the
+    same to the OpenAI-compatible API. Every other field must still match exactly.
+    """
+    if not isinstance(messages, list):
+        return None
+    canonical = []
+    for message in messages:
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "assistant"
+            and message.get("tool_calls")
+            and "content" in message
+            and message["content"] is None
+        ):
+            message = {key: value for key, value in message.items() if key != "content"}
+        canonical.append(message)
+    return canonical
+
+
+# Field names that may be named in local diagnostics; anything else is reported as "other".
+_KNOWN_MESSAGE_FIELDS = frozenset(
+    {"reasoning", "reasoning_details", "reasoning_content", "refusal", "annotations", "audio"}
+)
+_SAFE_FINISH = frozenset(
+    {"stop", "length", "content_filter", "tool_calls", "error", "function_call", "end_turn"}
+)
+
+
+class ResponseShapeError(ValueError):
+    """A refused upstream response shape; ``reason`` and ``detail`` are sanitized codes."""
+
+    def __init__(self, reason, detail=None):
+        super().__init__(reason)
+        self.reason, self.detail = reason, detail
+
+
 def normalize_response(data: dict) -> CompletionResult:
-    choice = data["choices"][0]
-    message = choice["message"]
+    if not isinstance(data, dict):
+        raise ResponseShapeError("unsupported_response_schema")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ResponseShapeError("unsupported_response_schema")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict) or "finish_reason" not in choice:
+        raise ResponseShapeError("unsupported_response_schema")
     content, finish = message.get("content"), choice["finish_reason"]
     calls = message.get("tool_calls") or []
-    if calls and any(
-        value is not None
-        for key, value in message.items()
-        if key not in {"role", "content", "tool_calls"}
-    ):
-        # Opaque provider metadata cannot be silently discarded across turns.
-        raise ValueError
-    if (
-        (content is not None and (not isinstance(content, str) or len(content) > 65536))
-        or message.get("role") != "assistant"
-        or message.get("function_call")
-        or finish not in {"stop", "length", "content_filter", "tool_calls"}
-        or (not content and not calls)
-        or (bool(calls) != (finish == "tool_calls"))
-        or not isinstance(calls, list)
-        or len(calls) > 16
-    ):
-        raise ValueError
-    identifier, created = data["id"], data["created"]
+    if calls:
+        extra = sorted(
+            key
+            for key, value in message.items()
+            if key not in {"role", "content", "tool_calls"} and value is not None
+        )
+        if extra:
+            # Opaque provider metadata cannot be silently discarded across turns.
+            named = sorted({key if key in _KNOWN_MESSAGE_FIELDS else "other" for key in extra})
+            raise ResponseShapeError("tool_calls_with_provider_metadata", ",".join(named))
+    if message.get("role") != "assistant":
+        raise ResponseShapeError("invalid_role")
+    if message.get("function_call"):
+        raise ResponseShapeError("legacy_function_call")
+    if content is not None and (not isinstance(content, str) or len(content) > 65536):
+        raise ResponseShapeError("invalid_content")
+    if finish not in {"stop", "length", "content_filter", "tool_calls"}:
+        raise ResponseShapeError(
+            "unsupported_finish_reason",
+            finish if finish in _SAFE_FINISH else ("null" if finish is None else "other"),
+        )
+    if not isinstance(calls, list):
+        raise ResponseShapeError("invalid_tool_call")
+    if len(calls) > 16:
+        raise ResponseShapeError("too_many_tool_calls")
+    # Reasoning models (for example GPT-OSS) can spend the whole output budget on
+    # reasoning: a completed, length-truncated response with no visible text is valid
+    # and its usage must be reconciled, not converted into an ambiguous failure.
+    if not content and not calls and finish != "length":
+        raise ResponseShapeError("missing_content")
+    if bool(calls) != (finish == "tool_calls"):
+        raise ResponseShapeError(
+            "finish_reason_mismatch", finish if finish in _SAFE_FINISH else "other"
+        )
+    identifier, created = data.get("id"), data.get("created")
     if not isinstance(identifier, str) or not identifier or type(created) is not int or created < 0:
-        raise ValueError
+        raise ResponseShapeError("invalid_identity")
     raw_usage = data.get("usage")
     usage = None
     if raw_usage is not None:
-        values = [raw_usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")]
+        if not isinstance(raw_usage, dict):
+            raise ResponseShapeError("invalid_usage")
+        values = [raw_usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")]
         if any(type(n) is not int or n < 0 for n in values):
-            raise ValueError
+            raise ResponseShapeError("invalid_usage")
         usage = TokenUsage(*values)
-    parsed = tuple(ToolCall.model_validate(call) for call in calls)
+    try:
+        parsed = tuple(ToolCall.model_validate(call) for call in calls)
+    except ValueError:
+        raise ResponseShapeError("invalid_tool_call") from None
     if len({call.id for call in parsed}) != len(parsed):
-        raise ValueError
+        raise ResponseShapeError("duplicate_tool_call_id")
     return CompletionResult(identifier, created, content, finish, usage, tool_calls=parsed)

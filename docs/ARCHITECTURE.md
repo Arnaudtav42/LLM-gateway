@@ -2,7 +2,7 @@
 
 ## Current implementation and target
 
-The modular monolith implements authenticated completions, a provider registry, scoped SQLite quota accounting, bounded routing and per-attempt security enforcement. M06 adds offline-verified agent paths for explicitly configured compatible Groq and OpenRouter models and text streaming for all three adapters. Groq inference was owner-confirmed in M01; M06 paths, Gemini and OpenRouter remain live-unverified. Cloudflare, cache and record/replay remain planned. Model eligibility, pricing, availability and account limits require current verification before live use. The diagrams and domain descriptions below include target design; milestone updates distinguish implemented behavior.
+The modular monolith implements authenticated completions, a provider registry, scoped SQLite quota accounting, bounded routing and per-attempt security enforcement. M06 adds offline-verified agent paths for explicitly configured compatible Groq and OpenRouter models and text streaming for all three adapters. Owner-reported live evidence (M06-V, 2026-12-04) covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); other paths, including Gemini and OpenRouter streaming and OpenRouter tools, remain live-unverified or deferred. Cloudflare, cache and record/replay remain planned. Model eligibility, pricing, availability and account limits require current verification before live use. The diagrams and domain descriptions below include target design; milestone updates distinguish implemented behavior.
 
 ```mermaid
 flowchart LR

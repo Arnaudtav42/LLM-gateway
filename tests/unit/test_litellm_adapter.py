@@ -66,7 +66,15 @@ async def test_real_litellm_path_single_transport_call(request_and_target):
     assert body["model"] == "openai/gpt-oss-20b"
     assert body["max_tokens"] == 16
     assert body["temperature"] == 0.5
-    assert set(body) <= {"model", "messages", "max_tokens", "temperature", "stream"}
+    assert set(body) <= {
+        "model",
+        "messages",
+        "max_tokens",
+        "temperature",
+        "stream",
+        "include_reasoning",
+    }
+    assert body["include_reasoning"] is False
 
 
 @pytest.mark.asyncio
@@ -152,3 +160,49 @@ async def test_real_transport_preserves_safe_retry_after(request_and_target):
     with pytest.raises(ProviderRateLimitError) as exc:
         await adapter.complete(*request_and_target, "synthetic-secret")
     assert exc.value.retry_after == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message, finish, accepted",
+    [
+        ({"role": "assistant", "content": "", "reasoning": "synthetic"}, "length", True),
+        ({"role": "assistant", "reasoning": "synthetic"}, "length", True),
+        ({"role": "assistant", "content": ""}, "stop", False),
+        ({"role": "assistant"}, "stop", False),
+    ],
+)
+async def test_reasoning_truncation_is_a_completed_response(
+    request_and_target, message, finish, accepted
+):
+    data = successful_response()
+    data["choices"][0].update(message=message, finish_reason=finish)
+    adapter = LiteLLMProvider(
+        "groq/openai/gpt-oss-20b",
+        3.0,
+        httpx.MockTransport(lambda _: httpx.Response(200, json=data)),
+    )
+    if accepted:
+        result = await adapter.complete(*request_and_target, "synthetic-secret")
+        assert result.finish_reason == "length" and not result.content
+        assert result.usage.total_tokens == 10
+    else:
+        with pytest.raises(ProviderResponseError):
+            await adapter.complete(*request_and_target, "synthetic-secret")
+
+
+def test_transport_message_comparison_is_narrow():
+    from zerocost_gateway.providers.litellm_adapter import _canonical_messages as canon
+
+    call = [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]
+    with_null = [{"role": "assistant", "tool_calls": call, "content": None}]
+    absent = [{"role": "assistant", "tool_calls": call}]
+    assert canon(with_null) == canon(absent)
+    # Anything else must still match exactly.
+    assert canon([{"role": "assistant", "tool_calls": call, "content": ""}]) != canon(absent)
+    assert canon([{"role": "assistant", "content": None}]) != canon([{"role": "assistant"}])
+    assert canon([{"role": "user", "content": None}]) != canon([{"role": "user"}])
+    other = [{"id": "d", "type": "function", "function": {"name": "f", "arguments": "{}"}}]
+    assert canon([{"role": "assistant", "tool_calls": other}]) != canon(absent)
+    assert canon(absent + [{"role": "tool", "tool_call_id": "c", "content": "x"}]) != canon(absent)
+    assert canon("not-a-list") is None

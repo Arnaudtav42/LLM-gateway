@@ -84,6 +84,10 @@ class Model(Frozen):
     context_window: int | None = Field(default=None, gt=0)
     maximum_output_tokens: int | None = Field(default=None, gt=0)
     gemini_signature_policy: Literal["required", "optional"] | None = None
+    # OpenRouter only: "exclude" sends the documented `reasoning: {exclude: true}` so the
+    # model still reasons (billed, counts toward max_tokens) but returns no reasoning. Set
+    # only after verifying that the pinned endpoint lists `reasoning` in supported_parameters.
+    openrouter_reasoning: Literal["exclude"] | None = None
     upstream_capabilities: Capabilities = Capabilities()
     gateway_capabilities: Capabilities = Capabilities(text_generation=True)
     prompt_price: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -99,6 +103,8 @@ class Model(Frozen):
     def gateway_features(self):
         if self.gemini_signature_policy is not None and self.provider_id != "gemini":
             raise ValueError("Gemini signature policy requires a Gemini model")
+        if self.openrouter_reasoning is not None and self.provider_id != "openrouter":
+            raise ValueError("OpenRouter reasoning policy requires an OpenRouter model")
         if len(set(self.supported_parameters)) != len(self.supported_parameters):
             raise ValueError("duplicate supported parameter")
         if any(

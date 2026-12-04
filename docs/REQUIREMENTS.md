@@ -1,6 +1,6 @@
 # Requirements and traceability
 
-M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07–M09 requirements are design targets. Only M01 Groq live inference has owner-reported evidence. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
+M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07–M09 requirements are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
 
 | ID | Requirement | Milestone |
 | --- | --- | --- |

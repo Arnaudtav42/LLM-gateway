@@ -1,6 +1,8 @@
 # M06 — Agent Compatibility report
 
-> **Owner decision (2026-12-03):** M06 remains **READY_FOR_REVIEW** until owner-operated live validation is complete ([procedure](../LIVE_VALIDATION.md)).
+> **Final owner decision (2026-12-04):** M06 and M06.1 are **VALIDATED (scoped)** and M06.2 is **VALIDATED**, within the v0.1.0 capability matrix of [M06_VALIDATION_REPORT §27.10–§28](M06_VALIDATION_REPORT.md). The original live criterion (zero `UNKNOWN` reservations) was **not met**; the owner explicitly accepted the narrower scope with documented limitations.
+>
+> Earlier decision (2026-12-03, superseded): M06 remained READY_FOR_REVIEW until owner-operated live validation was complete ([procedure](../LIVE_VALIDATION.md)).
 
 ## 1. Executive summary
 

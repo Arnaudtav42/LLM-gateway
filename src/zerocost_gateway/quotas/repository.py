@@ -42,7 +42,47 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS target_cooldowns (target_id TEXT PRIMARY KEY, until REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS recovery_cursor "
     "(id INTEGER PRIMARY KEY CHECK(id=1), last_id TEXT NOT NULL)",
+    # v4: renewable quota evidence, pinned separately from the enforcement identity.
+    "CREATE TABLE IF NOT EXISTS evidence_revisions "
+    "(limit_id TEXT PRIMARY KEY REFERENCES definitions(id), verified_at REAL NOT NULL, "
+    "expires_at REAL NOT NULL, reference TEXT NOT NULL)",
 )
+SCHEMA_VERSION = 4
+# policy_revisions.format: 1 = legacy (v3) hash of every QuotaLimit field, evidence
+# included; 2 = enforcement identity only (see ``enforcement_signature``).
+PIN_FORMAT_LEGACY, PIN_FORMAT_ENFORCEMENT = 1, 2
+# Renewable provenance: excluded from the enforcement identity, pinned in evidence_revisions.
+EVIDENCE_FIELDS = frozenset({"verified_at", "expires_at", "source_reference"})
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def legacy_policy_signature(limit):
+    """The v3 pin: every QuotaLimit field, including renewable evidence."""
+    return _digest(limit.model_dump(mode="json"))
+
+
+def enforcement_signature(limit):
+    """Every field that affects enforcement; evidence dates and reference excluded.
+
+    Kept: id, scope, metric, capacity, window (type, duration, anchor, timezone),
+    accounting basis, source kind, enabled, allow_estimates, and whether the limit
+    carries dated evidence at all (so expiry checks cannot be dropped by removing dates).
+    """
+    identity = limit.model_dump(mode="json", exclude=EVIDENCE_FIELDS)
+    identity["evidence_dated"] = limit.verified_at is not None
+    return _digest(identity)
+
+
+def evidence_record(limit):
+    """(verified_at, expires_at, reference digest); the raw reference is never stored."""
+    return (
+        limit.verified_at.timestamp(),
+        limit.expires_at.timestamp(),
+        hashlib.sha256((limit.source_reference or "").encode()).hexdigest(),
+    )
 
 
 def utc_now():
@@ -64,18 +104,35 @@ class QuotaRepository:
                         raise QuotaPersistenceError()
                 conn.execute("BEGIN IMMEDIATE")
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1, 2, 3):
+                if version not in range(SCHEMA_VERSION + 1):
                     raise QuotaPersistenceError()
+                # One transaction: additive DDL only; any failure rolls everything back.
                 for statement in SCHEMA:
                     conn.execute(statement)
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(reservations)")}
                 for name in ("logical_request_id", "target_id", "target_fingerprint"):
                     if name not in columns:
                         conn.execute(f"ALTER TABLE reservations ADD COLUMN {name} TEXT")
-                conn.execute("PRAGMA user_version=3")
+                # Existing pins keep format 1 (legacy) until verified against the
+                # configuration that produced them; they are never rewritten blindly.
+                if not self._pin_format(conn):
+                    conn.execute(
+                        "ALTER TABLE policy_revisions ADD COLUMN format INTEGER NOT NULL "
+                        f"DEFAULT {PIN_FORMAT_LEGACY}"
+                    )
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 conn.commit()
         except (sqlite3.Error, OSError):
             raise QuotaPersistenceError() from None
+
+    @staticmethod
+    def _pin_format(conn):
+        """Whether the v4 pin format column and evidence table exist (False on read-only v3)."""
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(policy_revisions)")}
+        tables = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_revisions'"
+        ).fetchone()
+        return "format" in columns and tables is not None
 
     @contextmanager
     def initialization_lock(self):
@@ -127,9 +184,33 @@ class QuotaRepository:
             )
         return now.astimezone(timezone.utc)
 
-    def _definitions(self, conn, limits, *, write=True):
+    def _definitions(self, conn, limits, now, *, write=True):
+        """Pin enforced limit definitions; refuse changes to limits or scopes already used.
+
+        Only enabled limits are pinned: a disabled limit is never enforced. A pin whose
+        limit (or scope) is not referenced by any usage entry is not active yet and is
+        replaced in the same transaction; this lets a provider configured later (for
+        example from a template whose limits were registered while disabled) be enabled
+        without touching existing accounting. Once a reservation references a limit or
+        scope, its enforcement identity is frozen: any change is refused with a sanitized
+        reason.
+
+        Evidence (``verified_at``, ``expires_at``, ``source_reference``) is renewable
+        without touching accounting, but only forward: on a used limit a change requires a
+        strictly newer ``verified_at`` that is not in the future. Expiry is still enforced
+        at dispatch by ``QuotaManager.policies``.
+        """
+        limits = [limit for limit in limits if limit.enabled]
         scoped = {}
         existing_scopes = set()
+        v4 = self._pin_format(conn)
+
+        def used(column, value):
+            return (
+                conn.execute(f"SELECT 1 FROM entries WHERE {column}=? LIMIT 1", (value,)).fetchone()
+                is not None
+            )
+
         for limit in limits:
             scoped.setdefault(limit.scope_id, []).append(limit.id)
             # The original signature preserves compatibility with earlier usage rows.
@@ -137,46 +218,109 @@ class QuotaRepository:
                 mode="json", include={"scope_id", "metric", "window", "accounting_basis"}
             )
             signature = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+            enforcement = enforcement_signature(limit)
             row = conn.execute(
                 "SELECT signature FROM definitions WHERE id=?", (limit.id,)
             ).fetchone()
-            if row and row[0] != signature:
-                raise QuotaConfigurationError()
-            if row:
+            revision = conn.execute(
+                "SELECT signature,"
+                + ("format" if v4 else str(PIN_FORMAT_LEGACY))
+                + " FROM policy_revisions WHERE limit_id=?",
+                (limit.id,),
+            ).fetchone()
+            legacy = revision is not None and revision[1] == PIN_FORMAT_LEGACY
+            if revision is not None and revision[1] not in (
+                PIN_FORMAT_LEGACY,
+                PIN_FORMAT_ENFORCEMENT,
+            ):
+                raise QuotaConfigurationError("unsupported_pin_format", limit.id)
+            definition_changed = bool(row and row[0] != signature)
+            revision_changed = revision is not None and revision[0] != (
+                legacy_policy_signature(limit) if legacy else enforcement
+            )
+            changed = definition_changed or revision_changed
+            active = bool((row or revision) and used("limit_id", limit.id))
+            if changed and active:
+                # A legacy pin hashes evidence too: a mismatch cannot tell a renewal from
+                # an enforcement change, so it fails closed until migrated (see M06.2).
+                reason = (
+                    "legacy_pin_mismatch"
+                    if legacy and not definition_changed
+                    else "active_limit_modified"
+                )
+                raise QuotaConfigurationError(reason, limit.id)
+            if row and not revision and active and not write:
+                raise QuotaConfigurationError("incomplete_pin", limit.id)
+            if row and not changed:
                 existing_scopes.add(limit.scope_id)
+            dated = limit.verified_at is not None
+            stored = (
+                conn.execute(
+                    "SELECT verified_at,expires_at,reference FROM evidence_revisions "
+                    "WHERE limit_id=?",
+                    (limit.id,),
+                ).fetchone()
+                if v4
+                else None
+            )
+            current = evidence_record(limit) if dated else None
+            if active and dated and stored is not None:
+                if current[0] < stored[0]:
+                    raise QuotaConfigurationError("limit_evidence_regressed", limit.id)
+                if current[0] == stored[0] and current != tuple(stored):
+                    raise QuotaConfigurationError("limit_evidence_not_reverified", limit.id)
             if write:
+                if changed:
+                    # Never used: no accounting depends on the previous definition.
+                    conn.execute(
+                        "UPDATE definitions SET signature=? WHERE id=?", (signature, limit.id)
+                    )
+                if changed or legacy:
+                    # A legacy pin reaches here only if it was reproduced exactly by this
+                    # configuration (or was never used), so conversion loses nothing.
+                    conn.execute(
+                        "UPDATE policy_revisions SET signature=?,format=? WHERE limit_id=?",
+                        (enforcement, PIN_FORMAT_ENFORCEMENT, limit.id),
+                    )
                 conn.execute(
                     "INSERT OR IGNORE INTO definitions(id,signature) VALUES(?,?)",
                     (limit.id, signature),
                 )
-            # Security-relevant configuration is pinned independently: concurrent
-            # processes cannot silently use different capacities or evidence.
-            full_policy = limit.model_dump(mode="json")
-            full_signature = hashlib.sha256(
-                json.dumps(full_policy, sort_keys=True).encode()
-            ).hexdigest()
-            revision = conn.execute(
-                "SELECT signature FROM policy_revisions WHERE limit_id=?", (limit.id,)
-            ).fetchone()
-            if revision and revision[0] != full_signature:
-                raise QuotaConfigurationError()
-            if not write and row and not revision:
-                raise QuotaConfigurationError()
-            if write:
                 conn.execute(
-                    "INSERT OR IGNORE INTO policy_revisions(limit_id,signature) VALUES(?,?)",
-                    (limit.id, full_signature),
+                    "INSERT OR IGNORE INTO policy_revisions(limit_id,signature,format) "
+                    "VALUES(?,?,?)",
+                    (limit.id, enforcement, PIN_FORMAT_ENFORCEMENT),
                 )
+                if not dated:
+                    conn.execute("DELETE FROM evidence_revisions WHERE limit_id=?", (limit.id,))
+                elif current[0] <= now.timestamp() and (
+                    stored is None or not active or current[0] > stored[0]
+                ):
+                    # Future-dated evidence is never recorded (and is refused at dispatch).
+                    conn.execute(
+                        "INSERT INTO evidence_revisions(limit_id,verified_at,expires_at,"
+                        "reference) VALUES(?,?,?,?) ON CONFLICT(limit_id) DO UPDATE SET "
+                        "verified_at=excluded.verified_at,expires_at=excluded.expires_at,"
+                        "reference=excluded.reference",
+                        (limit.id, *current),
+                    )
         for scope_id, limit_ids in scoped.items():
             signature = hashlib.sha256(json.dumps(sorted(limit_ids)).encode()).hexdigest()
             row = conn.execute(
                 "SELECT signature FROM scope_revisions WHERE scope_id=?", (scope_id,)
             ).fetchone()
-            if row and row[0] != signature:
-                raise QuotaConfigurationError()
+            changed = row and row[0] != signature
+            if changed and used("scope_id", scope_id):
+                raise QuotaConfigurationError("active_scope_modified", scope_id)
             if not write and not row and scope_id in existing_scopes:
-                raise QuotaConfigurationError()
+                if used("scope_id", scope_id):
+                    raise QuotaConfigurationError("incomplete_pin", scope_id)
             if write:
+                if changed:
+                    conn.execute(
+                        "UPDATE scope_revisions SET signature=? WHERE scope_id=?",
+                        (signature, scope_id),
+                    )
                 conn.execute(
                     "INSERT OR IGNORE INTO scope_revisions(scope_id,signature) VALUES(?,?)",
                     (scope_id, signature),
@@ -270,7 +414,7 @@ class QuotaRepository:
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN")
                 now = self._time(conn, write=False)
-                self._definitions(conn, limits, write=False)
+                self._definitions(conn, limits, now, write=False)
                 return self._availability(conn, limits, demand, now)
         except (sqlite3.Error, OSError):
             raise QuotaPersistenceError() from None
@@ -308,7 +452,7 @@ class QuotaRepository:
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 now = self._time(conn, write=True)
-                self._definitions(conn, limits)
+                self._definitions(conn, limits, now)
                 self._recover(conn, now)
                 details = self._availability(conn, limits, demand, now)
                 exhausted = [item for item in details if not item["available"]]
@@ -421,7 +565,7 @@ class QuotaRepository:
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 now = self._time(conn, write=True)
-                self._definitions(conn, limits)
+                self._definitions(conn, limits, now)
                 candidates = conn.execute(
                     "SELECT id,state,inflight FROM reservations WHERE state IN "
                     "('COMMITTED','RELEASED','EXPIRED','UNKNOWN') AND ended<? "
@@ -506,7 +650,7 @@ class QuotaRepository:
                     }
                     if len(expected) != len(limits) or stored != expected:
                         raise InvalidReservationError()
-                    self._definitions(conn, limits)
+                    self._definitions(conn, limits, now)
                     self._target_revision(conn, binding)
                 # Check the cooldown under the same write lock as dispatch so a
                 # concurrently recorded provider limit cannot slip between checks.

@@ -1,5 +1,7 @@
 """Safe error types; messages never contain upstream exception data."""
 
+import re
+
 
 class GatewayError(Exception):
     status = 400
@@ -65,18 +67,103 @@ class ProviderUnavailableError(GatewayError):
     error_type = "provider_error"
 
 
+_SAFE_DETAIL = re.compile(r"[a-z][a-z0-9_,]{0,95}")
+
+
 class ProviderResponseError(GatewayError):
+    """Public response stays generic; ``reason``/``upstream_status``/``detail`` are local only.
+
+    ``reason`` is one of ``REASONS``; ``detail`` is a short lowercase identifier list chosen
+    by the gateway (for example rejected metadata field names from a fixed allowlist), never
+    a body, prompt, tool argument, reasoning text, header or secret.
+    """
+
     status, code, message = 502, "provider_response", "Provider returned an invalid response."
     error_type = "provider_error"
+    REASONS = frozenset(
+        {
+            "unspecified",
+            "upstream_http_rejection",
+            "malformed_json",
+            "unsupported_response_schema",
+            "tool_calls_with_provider_metadata",
+            "invalid_tool_call",
+            "duplicate_tool_call_id",
+            "too_many_tool_calls",
+            "unsupported_finish_reason",
+            "finish_reason_mismatch",
+            "missing_content",
+            "invalid_content",
+            "invalid_role",
+            "legacy_function_call",
+            "invalid_identity",
+            "invalid_usage",
+            "unexpected_tool_calls",
+            "post_check_tool_calls",
+            "post_check_json_output",
+            "post_check_continuation",
+        }
+    )
+
+    def __init__(self, reason="unspecified", upstream_status=None, detail=None):
+        self.reason = reason if reason in self.REASONS else "unspecified"
+        self.upstream_status = (
+            upstream_status
+            if type(upstream_status) is int and 100 <= upstream_status <= 599
+            else None
+        )
+        self.detail = detail if isinstance(detail, str) and _SAFE_DETAIL.fullmatch(detail) else None
+        super().__init__(self.reason)
 
 
 class QuotaConfigurationError(GatewayError):
+    """The HTTP response stays generic; ``reason`` and ``subject`` are local diagnostics only.
+
+    ``reason`` is one of ``REASONS``. ``subject`` is a validated configuration identifier
+    (limit or scope ID), never a secret, value, capacity or evidence reference.
+    """
+
     status, code, message = (
         503,
         "quota_configuration",
         "Quota configuration is unavailable or invalid.",
     )
     error_type = "server_error"
+    REASONS = frozenset(
+        {
+            "invalid",
+            "active_limit_modified",
+            "active_scope_modified",
+            "incomplete_pin",
+            "no_limits",
+            "duplicate_limit",
+            "policy_file_invalid",
+            "scope_not_verified",
+            "limit_disabled",
+            "scope_without_limits",
+            "required_metrics_missing",
+            "limit_evidence_not_current",
+            "token_estimates_not_allowed",
+            "demand_invalid",
+            # M06.2 renewable evidence and v4 pin migration.
+            "limit_evidence_regressed",
+            "limit_evidence_not_reverified",
+            "legacy_pin_mismatch",
+            "unsupported_pin_format",
+        }
+    )
+
+    def __init__(self, reason: str = "invalid", subject: str | None = None):
+        self.reason = reason if reason in self.REASONS else "invalid"
+        self.subject = (
+            subject
+            if isinstance(subject, str)
+            and 0 < len(subject) <= 128
+            and subject.replace("-", "").replace("_", "").replace(".", "").isalnum()
+            and subject.isascii()
+            else None
+        )
+        super().__init__(f"{self.reason}: {self.subject}" if self.subject else self.reason)
 
 
 class QuotaPersistenceError(GatewayError):

@@ -456,6 +456,6 @@ def test_additive_schema_migration_preserves_existing_reservations(tmp_path):
         conn.execute("PRAGMA user_version=1")
     QuotaRepository(path)
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4  # M06.2 schema
         assert conn.execute("SELECT COUNT(*) FROM reservations").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM target_cooldowns").fetchone()[0] == 0

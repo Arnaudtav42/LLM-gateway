@@ -1,6 +1,6 @@
 # ZeroCost LLM Gateway
 
-A self-hosted modular gateway for authorized free-tier remote LLM inference. It does not host models. M06 adds client-executed function tools, bounded structured output, OpenAI-compatible SSE and opt-in Gemini native tool continuation for explicitly asserted models (offline verified only). M05 consolidates zero-cost authorization and binds reservations to their intended dispatch. M04 adds deterministic virtual-model routing and explicitly constrained fallback. M03 adds persistent local quota accounting, atomic reservations and recovery. M02 adds a configuration-driven registry, target-bound credentials and Groq, Gemini and OpenRouter adapters to the OpenAI-compatible text API. Groq live inference is owner-confirmed; Gemini and OpenRouter are verified offline only. No provider is enabled by default. M00–M05 are owner-validated within their offline scope; M06 remains READY_FOR_REVIEW pending owner-operated live validation (see the [roadmap](docs/ROADMAP.md)).
+A self-hosted modular gateway for authorized free-tier remote LLM inference. It does not host models. M06 adds client-executed function tools, bounded structured output, OpenAI-compatible SSE and opt-in Gemini native tool continuation for explicitly asserted models (offline verified only). M05 consolidates zero-cost authorization and binds reservations to their intended dispatch. M04 adds deterministic virtual-model routing and explicitly constrained fallback. M03 adds persistent local quota accounting, atomic reservations and recovery. M02 adds a configuration-driven registry, target-bound credentials and Groq, Gemini and OpenRouter adapters to the OpenAI-compatible text API. No provider is enabled by default. M00–M05 are owner-validated within their offline scope. M06 and M06.1 are owner-VALIDATED within a scoped v0.1.0 capability matrix and M06.2 is VALIDATED (owner decision, 2026-12-04). The owner-operated live campaign did not meet its original zero-`UNKNOWN` criterion; the owner accepted the narrower scope. The [capability matrix](docs/milestones/M06_VALIDATION_REPORT.md) lists what passed live and what is deferred (see the [roadmap](docs/ROADMAP.md)). Provider compatibility beyond that matrix, exact usage reconciliation and zero cost are not guaranteed: free-tier eligibility and billing remain owner responsibilities.
 
 ## Install and run
 
@@ -41,9 +41,15 @@ Live execution now requires explicitly configured quota scopes and limits, inclu
 
 [Routing setup](docs/M04_ROUTING.md) documents explicit virtual aliases, mandatory checks, strategy weights, attempt and deadline limits, conservative fallback and read-only inspection. The response `model` is the selected physical public alias. Examples are disabled, and real-provider routing has not been live-verified.
 
-## Agent compatibility (M06, READY_FOR_REVIEW)
+## Agent compatibility (M06, VALIDATED within the scoped v0.1.0 matrix)
 
-[Agent setup and limitations](docs/M06_AGENT_COMPATIBILITY.md) describes model-specific capability assertions, local tool execution, physical-alias pinning, structured outputs, stream accounting and owner-only examples. Gemini non-streaming tool continuation uses opt-in native metadata preservation; Gemini tool streaming remains disabled. Agent paths have offline synthetic coverage only. Automated tests never use live providers.
+[Agent setup and limitations](docs/M06_AGENT_COMPATIBILITY.md) describes model-specific capability assertions, local tool execution, physical-alias pinning, structured outputs, stream accounting and owner-only examples. Gemini non-streaming tool continuation uses opt-in native metadata preservation; Gemini tool streaming remains disabled.
+
+Live owner-reported results:
+- **Passed live:** Groq text, non-streaming tools, text streaming and streamed tool-call reconstruction; Gemini text and native non-streaming tool continuation; OpenRouter Flint text; virtual text and agent routing on Groq.
+- **Deferred:** Gemini text streaming, OpenRouter tool calling and OpenRouter streaming. OpenRouter Nemotron is not a validated release target.
+
+Automated tests never use live providers.
 
 ## OpenAI SDK example
 

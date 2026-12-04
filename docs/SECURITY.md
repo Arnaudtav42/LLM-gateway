@@ -1,6 +1,6 @@
 # Security model
 
-Per-milestone sections below describe the implemented controls (M01–M06). Cache, record/replay, mock and observability controls (M07–M08) remain future requirements. Only the M01 Groq path has owner-reported live evidence; all other provider and agent paths are verified offline only. Do not expose the service to untrusted networks without appropriate external controls.
+Per-milestone sections below describe the implemented controls (M01–M06). Cache, record/replay, mock and observability controls (M07–M08) remain future requirements. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); all other provider and agent paths are verified offline only, and deferred capabilities stay disabled or unadvertised. Do not expose the service to untrusted networks without appropriate external controls.
 
 ## Threats and controls
 

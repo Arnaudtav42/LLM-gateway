@@ -183,12 +183,18 @@ def enforce_adapter(settings, registry, target, provider, *, allow_injected):
         model_id = settings.provider_model
         provider_id = target.provider_id
         upstream = None
+        reasoning_exclude = False
     else:
-        model_id = registry.get_model(target.model_id).external_model_id
+        model = registry.get_model(target.model_id)
+        model_id = model.external_model_id
         provider_id = target.provider_id
         upstream = target.openrouter_provider
+        reasoning_exclude = model.openrouter_reasoning == "exclude"
     if isinstance(provider, StreamingProvider):
-        valid = request_provider_matches(provider, provider_id, model_id, upstream)
+        valid = (
+            request_provider_matches(provider, provider_id, model_id, upstream)
+            and provider.reasoning_exclude is reasoning_exclude
+        )
     elif isinstance(provider, LiteLLMProvider):
         valid = provider_id == "groq" and provider.provider_model == model_id
     elif isinstance(provider, HTTPProvider):
@@ -196,6 +202,8 @@ def enforce_adapter(settings, registry, target, provider, *, allow_injected):
             provider.provider_id == provider_id
             and provider.model == model_id
             and (provider_id != "openrouter" or provider.upstream == upstream)
+            # The configured reasoning policy is part of the authorized outbound request.
+            and provider.reasoning_exclude is reasoning_exclude
         )
     else:
         # Only application-supplied dependency injection can reach this branch; clients cannot.

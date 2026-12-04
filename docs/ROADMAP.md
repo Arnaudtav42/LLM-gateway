@@ -64,13 +64,18 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 
 ## M06 - Agent Compatibility
 
-- **Status:** READY_FOR_REVIEW (owner decision, 2026-12-03: kept until owner-operated live validation against Groq, Gemini and OpenRouter is complete).
+- **Status:** VALIDATED (scoped; owner decision, 2026-12-04) within the v0.1.0 capability matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md). The original live criterion requiring zero `UNKNOWN` reservations was **not met**; the owner explicitly accepted the narrower scope with documented limitations. Earlier decision (2026-12-03, superseded): READY_FOR_REVIEW until owner-operated live validation.
 - **Review:** External report-based technical review: acceptable within the offline implementation scope. Not owner VALIDATED; not live validated. Live procedure: [LIVE_VALIDATION.md](LIVE_VALIDATION.md).
 - **Objective:** Support common agent interactions.
 - **Scope:** Tool calling, streaming and external client examples.
 - **Dependencies:** M05
 - **Deliverables:** Compatibility contracts and examples.
 - **Acceptance criteria:** Tool and stream tests pass without live access; interrupted streams do not retry.
+- **M06.1 (Gemini native tool continuation): VALIDATED (scoped; owner decision, 2026-12-04).** Native non-streaming continuation on a physical Gemini alias passed live; virtual Gemini selection followed by native continuation was not exercised live.
+- **M06.2 (2026-12-04): VALIDATED (owner decision, 2026-12-04).** Real v3→v4 migration and evidence renewal passed owner-operated (no inference).
+  - Renewable quota evidence (schema v4 migration), the `UNKNOWN` lifecycle audit and LangChain alias hardening.
+  - Live campaign closed with documented limitations: the "no `UNKNOWN`" criterion was not met.
+  - A scoped v0.1.0 acceptance decision is proposed for the owner. See [M06_VALIDATION_REPORT §27](milestones/M06_VALIDATION_REPORT.md).
 
 ## M07 - Cache, Record, Replay & Mock
 
@@ -85,7 +90,7 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 
 - **Status:** TODO
 - **Objective:** Make service behavior observable and robust.
-- **Scope:** Sanitized structured logs, metrics, timeouts and reliability.
+- **Scope:** Sanitized structured logs, metrics, timeouts and reliability. Backlog (owner decision, 2026-12-04): a separate, privacy-conscious audit history of reservations and a configurable retention policy for the operational quota database, which today prunes finalized rows after the longest window.
 - **Dependencies:** M07
 - **Deliverables:** Operational instrumentation and failure tests.
 - **Acceptance criteria:** Sensitive values remain redacted; failure paths and metrics are tested.
@@ -100,5 +105,7 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 - **Acceptance criteria:** Critical findings resolved; owner reviews release and license; live smoke only opt-in.
 
 ## Deferred beyond v0.1.0
+
+- **Capabilities deferred by the scoped M06 acceptance** (owner decision, 2026-12-04): Gemini text streaming; OpenRouter tool calling (Flint and Nemotron) and streaming; Nemotron as a release target; complete streaming agent loops; live upstream 429 fallback (offline only); virtual Gemini selection with native continuation. See [M06_VALIDATION_REPORT §27.10–§28](milestones/M06_VALIDATION_REPORT.md).
 
 - **Per-application gateway authentication and multi-tenant isolation** (owner decision, 2026-12-03). v0.1.0 has one gateway Bearer key; all clients of a gateway instance form a single trust domain. See [SECURITY.md](SECURITY.md#m06-v-shared-gateway-key-trust-boundary).

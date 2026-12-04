@@ -3,8 +3,23 @@
 import argparse
 import json
 import os
+import re
 
 from openai import OpenAI, OpenAIError
+
+DEFAULT_MAX_TOKENS = 64
+MAX_TOKENS_LIMIT = 256  # explicit --max-tokens only; the gateway still applies its own caps
+
+
+def bounded_tokens(maximum):
+    """argparse type: a plain decimal integer from 1 to ``maximum`` (no signs, spaces or _)."""
+
+    def parse(text):
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", text) or int(text) > maximum:
+            raise argparse.ArgumentTypeError(f"must be an integer from 1 to {maximum}")
+        return int(text)
+
+    return parse
 
 
 def main():
@@ -12,6 +27,12 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--tools", action="store_true")
+    parser.add_argument(
+        "--max-tokens",
+        type=bounded_tokens(MAX_TOKENS_LIMIT),
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Output token limit, 1 to {MAX_TOKENS_LIMIT} (default {DEFAULT_MAX_TOKENS})",
+    )
     args = parser.parse_args()
     key = os.environ.get("ZEROCOST_GATEWAY_API_KEY", "")
     if not args.live or not key:
@@ -20,7 +41,7 @@ def main():
     payload = {
         "model": args.model,
         "messages": [{"role": "user", "content": "Say hello."}],
-        "max_tokens": 64,
+        "max_tokens": args.max_tokens,
         "stream": True,
     }
     if args.tools:

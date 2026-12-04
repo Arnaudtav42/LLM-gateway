@@ -535,7 +535,7 @@ def test_v2_reservation_migration_preserves_usage_but_cannot_authorize_target(tm
         conn.execute("PRAGMA user_version=2")
     repo = QuotaRepository(path)
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4  # M06.2 schema
         assert conn.execute("SELECT state,logical_request_id FROM reservations").fetchone() == (
             "RESERVED",
             None,

@@ -254,8 +254,8 @@ def reserve():
     if fake.calls != 1 or response["model"] != ALIAS:
         fail("synthetic completion did not execute exactly once")
     version, rows = reservations()
-    if version != 3 or len(rows) != 1:
-        fail("expected one reservation in schema version 3")
+    if version != 4 or len(rows) != 1:  # schema v4 since M06.2 (renewable quota evidence)
+        fail("expected one reservation in schema version 4")
     check_bound(rows[0], expected_fingerprint())
     print(f"reserve: one bound COMMITTED reservation {rows[0][0]}")
     print(f"RESERVATION_ID={rows[0][0]}")
@@ -263,7 +263,7 @@ def reserve():
 
 def verify(reservation_id):
     version, rows = reservations()
-    if version != 3 or [row[0] for row in rows] != [reservation_id]:
+    if version != 4 or [row[0] for row in rows] != [reservation_id]:
         fail("persisted reservation missing after container replacement")
     fingerprint = expected_fingerprint()
     check_bound(rows[0], fingerprint)

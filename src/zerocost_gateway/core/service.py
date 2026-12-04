@@ -56,6 +56,9 @@ from zerocost_gateway.security.guard import enforce, enforce_registry
 from zerocost_gateway.settings import Settings
 
 logger = logging.getLogger("zerocost_gateway.requests")
+# WARNING level so it reaches stderr without logging configuration. Only sanitized codes,
+# configuration identifiers and local IDs: never bodies, prompts, arguments, headers or keys.
+diagnostics = logging.getLogger("zerocost_gateway.diagnostics")
 
 
 class CompletionService:
@@ -314,6 +317,7 @@ class CompletionService:
                     c.multiple_tool_calls is True
                     for c in (model.upstream_capabilities, model.gateway_capabilities)
                 ),
+                reasoning_exclude=model.openrouter_reasoning == "exclude",
             )
         elif self.provider_factory is not None:
             provider = self.provider_factory(target, model)
@@ -510,7 +514,7 @@ class CompletionService:
             attempt.reservation_id = reservation
         try:
             with manager.repository.execution_lock(reservation):
-                return await self._execute_reserved(
+                return await self._execute_reserved_logged(
                     manager,
                     scopes,
                     verified,
@@ -541,6 +545,58 @@ class CompletionService:
             if self._quota_manager is None:
                 self._quota_manager = manager_for(self.settings, self.registry)
             return self._quota_manager
+
+    async def _execute_reserved_logged(self, manager, scopes, verified, reservation, *args):
+        target, streaming = args[2], bool(getattr(args[1], "stream", False))
+
+        def log(event, accounting, reason, upstream_status=None, detail=None, **extra):
+            diagnostics.warning(
+                json.dumps(
+                    {
+                        "event": event,
+                        "provider": target.provider_id,
+                        "target_id": getattr(target, "id", None),
+                        "reservation_id": reservation,
+                        "reason": reason,
+                        "upstream_status": upstream_status,
+                        "detail": detail,
+                        "accounting": accounting,
+                        **extra,
+                    },
+                    sort_keys=True,
+                )
+            )
+
+        try:
+            return await self._execute_reserved(manager, scopes, verified, reservation, *args)
+        except ProviderResponseError as exc:
+            committed = exc.reason.startswith("post_check_")
+            log(
+                "provider_response_rejected",
+                "committed" if committed else "unknown",
+                exc.reason,
+                exc.upstream_status,
+                exc.detail,
+            )
+            raise
+        except asyncio.CancelledError:
+            if streaming:
+                log("provider_stream_failed", "unknown", "client_cancelled")
+            raise
+        except GatewayError as exc:
+            diagnostic = getattr(exc, "diagnostic", None)
+            if streaming and isinstance(diagnostic, dict):
+                log(
+                    "provider_stream_failed",
+                    "unknown",
+                    diagnostic.get("reason"),
+                    diagnostic.get("upstream_status"),
+                    diagnostic.get("detail"),
+                    code=exc.code,
+                    events=diagnostic.get("events"),
+                    content_delivered=diagnostic.get("content_delivered"),
+                )
+            raise
 
     async def _execute_reserved(
         self,
@@ -690,23 +746,23 @@ class CompletionService:
                     for call in result.tool_calls
                 )
             ):
-                raise ProviderResponseError()
+                raise ProviderResponseError("post_check_tool_calls")
             if isinstance(request.tool_choice, NamedToolChoice) and any(
                 call.function.name != request.tool_choice.function.name
                 for call in result.tool_calls
             ):
-                raise ProviderResponseError()
+                raise ProviderResponseError("post_check_tool_calls")
             if len(result.tool_calls) > 1:
                 if self.registry is None:
-                    raise ProviderResponseError()
+                    raise ProviderResponseError("post_check_tool_calls")
                 model = self.registry.get_model(target.model_id)
                 if not all(
                     c.multiple_tool_calls is True
                     for c in (model.upstream_capabilities, model.gateway_capabilities)
                 ):
-                    raise ProviderResponseError()
+                    raise ProviderResponseError("post_check_tool_calls")
         elif request.tool_choice == "required" or isinstance(request.tool_choice, NamedToolChoice):
-            raise ProviderResponseError()
+            raise ProviderResponseError("post_check_tool_calls")
         if request.response_format and request.response_format.type in {
             "json_object",
             "json_schema",
@@ -723,7 +779,7 @@ class CompletionService:
                     schema = request.response_format.json_schema.schema_definition
                     Draft202012Validator(schema).validate(value)
             except (TypeError, ValueError, RecursionError, JSONSchemaValidationError):
-                raise ProviderResponseError() from None
+                raise ProviderResponseError("post_check_json_output") from None
         from zerocost_gateway.providers.gemini_native import GeminiNativeProvider
 
         if isinstance(provider, GeminiNativeProvider):

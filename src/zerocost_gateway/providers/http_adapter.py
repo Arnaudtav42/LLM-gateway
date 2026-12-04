@@ -13,7 +13,7 @@ from zerocost_gateway.domain.errors import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
-from zerocost_gateway.providers.litellm_adapter import normalize_response
+from zerocost_gateway.providers.litellm_adapter import ResponseShapeError, normalize_response
 from zerocost_gateway.providers.rate_limits import openrouter_cooldown
 
 ENDPOINTS = MappingProxyType(
@@ -32,9 +32,15 @@ class HTTPProvider:
         timeout: float,
         upstream: str | None = None,
         transport=None,
+        reasoning_exclude: bool = False,
     ):
         if provider_id not in ENDPOINTS or (provider_id == "openrouter" and not upstream):
             raise ValueError("Invalid provider configuration")
+        if reasoning_exclude is not False and (
+            reasoning_exclude is not True or provider_id != "openrouter"
+        ):
+            raise ValueError("Invalid provider configuration")
+        self.reasoning_exclude = reasoning_exclude
         self.provider_id, self.model, self.timeout, self.upstream, self.transport = (
             provider_id,
             model,
@@ -78,6 +84,8 @@ class HTTPProvider:
                 "require_parameters": True,
                 "max_price": {"prompt": 0, "completion": 0, "request": 0},
             }
+            if self.reasoning_exclude:
+                body["reasoning"] = {"exclude": True}
         try:
             async with httpx.AsyncClient(
                 transport=self.transport
@@ -112,11 +120,20 @@ class HTTPProvider:
         if response.status_code >= 500:
             raise ProviderUnavailableError()
         if response.status_code != 200:
-            raise ProviderResponseError()
+            # For example an OpenRouter 400/404 when no allowed endpoint accepts the request.
+            raise ProviderResponseError(
+                "upstream_http_rejection", upstream_status=response.status_code
+            )
         try:
-            result = normalize_response(response.json())
-            if result.tool_calls and not request.tools:
-                raise ValueError("unexpected tool calls")
-            return replace(result, cooldown_seconds=cooldown)
+            data = response.json()
+        except ValueError:
+            raise ProviderResponseError("malformed_json", upstream_status=200) from None
+        try:
+            result = normalize_response(data)
+        except ResponseShapeError as exc:
+            raise ProviderResponseError(exc.reason, 200, exc.detail) from None
         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-            raise ProviderResponseError() from None
+            raise ProviderResponseError("unsupported_response_schema", 200) from None
+        if result.tool_calls and not request.tools:
+            raise ProviderResponseError("unexpected_tool_calls", 200)
+        return replace(result, cooldown_seconds=cooldown)
