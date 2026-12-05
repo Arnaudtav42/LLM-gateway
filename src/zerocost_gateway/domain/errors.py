@@ -176,6 +176,34 @@ class InvalidReservationError(GatewayError):
     error_type = "server_error"
 
 
+class QuotaRecoveryRefused(GatewayError):
+    """M08.3 local operator recovery refused; never exposed over HTTP.
+
+    ``reason`` is one of ``REASONS``: a fixed, sanitized code naming why the selected
+    reservation is not eligible right now. Nothing was changed.
+    """
+
+    status, code, message = 409, "quota_recovery_refused", "Quota recovery was refused."
+    REASONS = frozenset(
+        {
+            "unspecified",
+            "invalid_reservation_id",
+            "not_found",
+            "not_unknown",
+            "no_concurrent_slot",
+            "in_progress",
+            "gateway_active",
+            "not_confirmed",
+            "ledger_missing",
+            "ledger_schema_unsupported",
+        }
+    )
+
+    def __init__(self, reason: str = "unspecified"):
+        self.reason = reason if reason in self.REASONS else "unspecified"
+        super().__init__(self.reason)
+
+
 class LocalQuotaExhausted(GatewayError):
     status, code, message = 429, "local_quota_exhausted", "Configured quota capacity exhausted"
     error_type = "rate_limit_error"

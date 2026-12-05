@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 
 from zerocost_gateway.config.registry import load_config
 from zerocost_gateway.domain.contracts import CompletionRequest
@@ -115,6 +116,10 @@ def main():
             json.dumps(
                 {
                     "label": "local accounting only; not provider remaining quota",
+                    # M08.3: the instant these figures describe (UTC); per-limit times are
+                    # UTC ISO 8601 too (``reset_at`` for fixed and calendar windows,
+                    # ``earliest_release_at``/``full_release_at`` for rolling windows).
+                    "as_of": datetime.now(timezone.utc).isoformat(),
                     "models": snapshots,
                 },
                 indent=2,

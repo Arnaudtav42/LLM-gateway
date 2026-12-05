@@ -195,3 +195,17 @@ Design: [ARCHITECTURE](ARCHITECTURE.md#m082-durable-quota-audit-history).
 - **Disk exhaustion:** capacities count events, not bytes. A failing audit filesystem stops delivery without loss; a failing ledger filesystem stops quota operations (fail closed), and no reconciliation is guaranteed then.
 - **Trigger clock:** the manual marker clear is timestamped with SQLite's wall clock, not the ledger's monotonic transaction clock.
 - **Trusted host:** the same POSIX trust assumptions as the quota ledger and protected storage apply.
+
+## M08.3 operator diagnostics and recovery
+
+- **Read-only guarantee:** the doctor never creates or migrates a file, recovers, prunes, renews evidence, drains, cleans up or activates auditing, never decrypts protected entries, and never builds a provider, resolves a credential or opens a socket. Tests compare database bytes and file lists before and after, and check in a subprocess that no provider, HTTP or credential module is loaded.
+- **Privacy:** output names checks, statuses, enumerated reasons, counts, amounts, metric names, public aliases and UTC times. It never contains a secret, key, prompt, completion, file path, exception message, internal limit identifier, account or fingerprint. Invalid settings are reported by name only. The JSON report is still operational metadata: share it deliberately.
+- **Evidence honesty:** the doctor distinguishes local facts, owner-attested statements and recorded evidence. Provider-side quota, pricing and evidence validity are always NOT_VERIFIED, and quota figures are labelled as local accounting.
+- **Recovery safety:** recovery needs an exact confirmation phrase, revalidates inside one `BEGIN IMMEDIATE` transaction, and refuses a held execution lock, an unexpired lease or a live dispatch. It never changes an UNKNOWN state, charge or window, so UNKNOWN accounting is never weakened. It is captured by the audit outbox when coverage is active and changes nothing when refused.
+- **Tightening:** read-only audit commands now refuse a shared audit directory, as the gateway does.
+- **Limitations:**
+  - execution-lock checks only see processes on the same host and filesystem;
+  - opening a WAL-mode ledger read-only can create the `-wal` and `-shm` sidecar files SQLite needs; database contents are never written;
+  - the evidence guard uses the real wall clock; an injected `now` (tests and examples only; the CLI has no clock option) changes quota times, not evidence decisions;
+  - the operator, not the gateway, attests that a provider request reached a terminal state before `release-slot`;
+  - backups and restores can make the ledger under-count recent usage, rewind the storage counter or diverge from audit history (see OPERATIONS).

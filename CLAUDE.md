@@ -4,8 +4,8 @@
 
 ## Start of every session
 
-1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M08_2_VALIDATION_REPORT.md`; see also `M08_1_VALIDATION_REPORT.md`, `M07_4_VALIDATION_REPORT.md`, `M07_3_VALIDATION_REPORT.md`, `M07_2_VALIDATION_REPORT.md`, `M07_1_VALIDATION_REPORT.md` and `M06_VALIDATION_REPORT.md`).
-   Current milestone: M08 (IN_PROGRESS) on branch `m08-observability`. M07 is VALIDATED (2026-12-05, offline integration only; real-provider RECORD and CACHE not validated). M08 order: M08.1 Observability & Metrics (VALIDATED 2026-12-05, offline only; commit `34fa176` on `m08-observability`) → M08.2 Persistent Audit History (VALIDATED 2026-12-05, offline and trusted-host scope; committed on `m08-observability`) → M08.3 Operator Diagnostics & Safe Maintenance (authorized 2026-12-05) → M08.4 Reliability & Fault Injection (three review items retained in ROADMAP; not started). Each sub-milestone needs explicit owner authorization.
+1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M08_3_VALIDATION_REPORT.md`; see also `M08_2_VALIDATION_REPORT.md`, `M08_1_VALIDATION_REPORT.md`, `M07_4_VALIDATION_REPORT.md`, `M07_3_VALIDATION_REPORT.md`, `M07_2_VALIDATION_REPORT.md`, `M07_1_VALIDATION_REPORT.md` and `M06_VALIDATION_REPORT.md`).
+   Current milestone: M08 (IN_PROGRESS) on branch `m08-observability`. M07 is VALIDATED (2026-12-05, offline integration only; real-provider RECORD and CACHE not validated). M08 order: M08.1 Observability & Metrics (VALIDATED 2026-12-05, offline only; commit `34fa176` on `m08-observability`) → M08.2 Persistent Audit History (VALIDATED 2026-12-05, offline and trusted-host scope; commit `3e4d9f3` on `m08-observability`) → M08.3 Operator Diagnostics & Safe Maintenance (VALIDATED 2026-12-05, offline and trusted-host scope; committed on `m08-observability`) → M08.4 Reliability, Fault Injection & Final Hardening (authorized 2026-12-05; v0.1.0 scope frozen). Each sub-milestone needs explicit owner authorization.
 2. Inspect the repository: `git status --short`, `git log` (the repository may still have no commits, so untracked files are real project code).
 3. Work only on the milestone the owner has explicitly authorized. Stop after it, report, and wait. Never start the next milestone and never mark a milestone VALIDATED: only the owner does.
 
@@ -22,6 +22,7 @@
 - Never run RECORD against a real provider: it is live inference. Use the synthetic harness (`examples/record_replay_offline.py`, `tests/integration/test_record_replay_m07.py`).
 - Never run the audit CLI (`python -m zerocost_gateway.audit.admin`) or enable `ZEROCOST_AUDIT_ENABLED` against the owner's quota ledger or audit database: activation migrates the ledger to schema v5. Tests and examples use synthetic ledgers only.
 - The exact cache is LIVE-only: never enable it against a real provider yourself. Use `examples/exact_cache_offline.py` and `tests/integration/test_exact_cache_m07.py`. Never run the storage CLI (`python -m zerocost_gateway.storage.admin`) against the owner's store or key; tests and examples use temporary stores and synthetic keys only.
+- Never run the doctor (`python -m zerocost_gateway.doctor`) or the quota recovery CLI (`python -m zerocost_gateway.quotas.admin`) against the owner's configuration, ledger, store or audit database: both are owner-operated. Tests, examples and the Docker probe use synthetic temporary data only.
 - Never run live inference. Live smoke tests are owner-operated only ([docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md)); document the exact command for the owner instead.
 
 ## Git

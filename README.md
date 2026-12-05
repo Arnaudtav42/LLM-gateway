@@ -154,6 +154,23 @@ env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/audit_offline.py   # o
 
 See [ARCHITECTURE](docs/ARCHITECTURE.md#m082-durable-quota-audit-history) and [SECURITY](docs/SECURITY.md#m082-quota-audit-history-privacy-integrity-and-failure-model).
 
+## Operator diagnostics (M08.3)
+
+`python -m zerocost_gateway.doctor` checks configuration, evidence, quota, protected storage and audit health without changing anything. It never migrates, recovers, renews, drains, decrypts or contacts a provider. Each check is OK, WARNING, ERROR, DISABLED, NOT_APPLICABLE or NOT_VERIFIED, with a basis (local fact, owner-attested, recorded evidence). Quota figures are local accounting with UTC reset and release times. `--json` gives a versioned contract. Exit codes are 0 OK, 1 WARNING, 2 ERROR, 3 internal failure and 64 usage.
+
+Unresolved reservations are recovered explicitly, with the gateway stopped and a backup taken:
+
+```sh
+python -m zerocost_gateway.doctor --json
+python -m zerocost_gateway.quotas.admin unresolved
+python -m zerocost_gateway.quotas.admin preview --reservation <id>
+python -m zerocost_gateway.quotas.admin recover-orphans --confirm RECOVER_ORPHANED_DISPATCHES
+python -m zerocost_gateway.quotas.admin release-slot --reservation <id> --confirm CONFIRMED_TERMINAL_PROVIDER_REQUEST
+env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/doctor_offline.py   # offline demo
+```
+
+`release-slot` frees only the concurrent slot of an UNKNOWN reservation; its conservative charge stays until the window releases it. See [OPERATIONS](docs/OPERATIONS.md) for the workflow, backups and maintenance.
+
 ## Scope and license
 
 The registry is startup-loaded. Hot reload and the exact cache are not implemented; RECORD and REPLAY are described above. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.

@@ -18,7 +18,7 @@ def validate_storage_settings(settings) -> StorageKeys | None:
     return keys
 
 
-def open_protected_store(settings, *, clock=None, create=True):
+def open_protected_store(settings, *, clock=None, create=True, read_only=False):
     from zerocost_gateway.storage.repository import ProtectedStore
 
     keys = validate_storage_settings(settings)
@@ -34,5 +34,6 @@ def open_protected_store(settings, *, clock=None, create=True):
         budget_bytes=settings.storage_budget_bytes,
         quota_database=settings.quota_database,
         create=create,
+        read_only=read_only,
         **options,
     )

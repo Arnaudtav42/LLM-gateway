@@ -69,66 +69,28 @@ PY
 ```
 
 Keep the backup private; never restore an old snapshot into live service without a separate accounting review. Preserve the M03 volume.
-3. With all gateway processes stopped, inspect the correct database read-only. This prints only reservation IDs and timestamps, not credentials or payloads:
+3. With all gateway processes stopped, inspect the correct database read-only (M08.3 replaces the earlier raw SQL; see [OPERATIONS](OPERATIONS.md), section 2). This prints only reservation ids, states and UTC times, not credentials or payloads:
 
 ```sh
-python - <<'PY'
-import os, sqlite3
-from pathlib import Path
-path = Path(os.environ.get("ZEROCOST_QUOTA_DATABASE", "data/quotas.sqlite3")).resolve()
-if not path.is_file():
-    raise SystemExit("Database not found; no changes made.")
-with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-    for row in db.execute("SELECT id,state,datetime(created,'unixepoch'),inflight "
-                          "FROM reservations WHERE state IN ('UNKNOWN','DISPATCHED')"):
-        print(*row)
-PY
+python -m zerocost_gateway.quotas.admin unresolved
+python -m zerocost_gateway.quotas.admin preview --reservation <id>
 ```
 
-4. If a record is `DISPATCHED`, recover orphaned process locks **only after stopping all processes** using the following local command; this moves safely detected orphaned work to `UNKNOWN` and does not release usage:
+4. If a record is `DISPATCHED`, recover orphaned process locks **only after stopping all processes**. This moves safely detected orphaned work to `UNKNOWN` and does not release usage; a reservation whose worker still holds its lock is never touched:
 
 ```sh
-python - <<'PY'
-import os
-from pathlib import Path
-from zerocost_gateway.quotas.repository import QuotaRepository
-path = Path(os.environ.get("ZEROCOST_QUOTA_DATABASE", "data/quotas.sqlite3")).resolve()
-if not path.is_file():
-    raise SystemExit("Database not found; no recovery performed.")
-QuotaRepository(path).recover()
-print("Orphan recovery completed; inspect reservations again.")
-PY
+python -m zerocost_gateway.quotas.admin recover-orphans --confirm RECOVER_ORPHANED_DISPATCHES
 ```
 
 Reinspect. A provider request ID or authoritative provider status/log must establish that this specific request is terminal and no longer consuming a concurrent slot. The gateway does not persist provider request IDs, so reliable correlation may be unavailable. An HTTP timeout, lack of a dashboard entry, or an expired lease alone is not sufficient. Record the evidence privately; if it cannot be obtained, leave the slot reserved.
-5. Only after independent review of that evidence, and while all gateway processes remain stopped, the operator may clear **only** the concurrent in-flight marker for the matching `UNKNOWN` reservation. The following explicit local command prompts for the reservation ID and confirmation; it does not change `UNKNOWN`, request/token entries, amounts or reset windows:
+5. Only after independent review of that evidence, and while all gateway processes remain stopped, the operator may clear **only** the concurrent in-flight marker for the matching `UNKNOWN` reservation. The command revalidates everything in one transaction and refuses (nothing changed) an invalid or unknown id, a reservation that is not `UNKNOWN` or holds no slot, a reservation whose worker still holds its lock, and a ledger with a running dispatch. It does not change `UNKNOWN`, request/token entries, amounts or reset windows:
 
 ```sh
-python - <<'PY'
-import os, re, sqlite3
-from pathlib import Path
-path = Path(os.environ.get("ZEROCOST_QUOTA_DATABASE", "data/quotas.sqlite3")).resolve()
-if not path.is_file():
-    raise SystemExit("Database not found; no changes made.")
-rid = input("Reviewed reservation ID: ").strip()
-if not re.fullmatch(r"[0-9a-f]{32}", rid):
-    raise SystemExit("Invalid reservation ID; no changes made.")
-if input("Type CONFIRMED_TERMINAL_PROVIDER_REQUEST: ").strip() != "CONFIRMED_TERMINAL_PROVIDER_REQUEST":
-    raise SystemExit("Not confirmed; no changes made.")
-with sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=3) as db:
-    db.execute("PRAGMA foreign_keys=ON")
-    db.execute("BEGIN IMMEDIATE")
-    changed = db.execute("UPDATE reservations SET inflight=0 "
-                         "WHERE id=? AND state='UNKNOWN' AND inflight=1", (rid,)).rowcount
-    if changed != 1:
-        db.rollback()
-        raise SystemExit("No matching unknown in-flight reservation; no changes made.")
-    db.commit()
-print("Concurrent marker cleared; unknown request/token accounting remains.")
-PY
+python -m zerocost_gateway.quotas.admin release-slot --reservation <id> \
+    --confirm CONFIRMED_TERMINAL_PROVIDER_REQUEST
 ```
 
-When M08.2 audit coverage is active on this ledger, step 4 records `orphan_recovered` events and step 5 records a `concurrent_marker_cleared` event (a v5 trigger) in the same transaction; deliver them with `python -m zerocost_gateway.audit.admin drain`.
+When M08.2 audit coverage is active on this ledger, step 4 records `orphan_recovered` events and step 5 records a `concurrent_marker_cleared` event (the v5 trigger) in the same transaction; deliver them with `python -m zerocost_gateway.audit.admin drain`. Without coverage, no durable audit event is captured.
 
 6. Reinspect accounting before restarting the gateway. Request and token amounts remain UNKNOWN and conservatively counted until their relevant windows expire or reliable reconciliation occurs. This is not a public reset, an automatic reset, or evidence that no tokens were consumed. Do not delete reservations or edit amounts.
 

@@ -90,5 +90,6 @@ class StorageUnavailableError(StorageError):
             "platform",
             "nonce_budget",
             "database_substituted",
+            "read_only",
         }
     )

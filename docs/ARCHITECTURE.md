@@ -718,8 +718,47 @@ Its own SQLite file (`application_id` "ZCAU", `user_version` 1, STRICT tables, W
 
 Read-only commands never create or migrate a database, never run quota recovery, cleanup or evidence renewal (no `QuotaRepository` is constructed), never change a reservation and never call a provider (tested on a v4 ledger with an expired lease and an orphaned dispatch: bytes and states unchanged).
 
-Timestamps are UTC ISO 8601. Full diagnostics are M08.3.
+Timestamps are UTC ISO 8601. Full diagnostics: M08.3 (`doctor`).
 
 ### Metrics
 
 `zerocost_audit_events_delivered_total`, `zerocost_audit_delivery_failures_total{reason}`, `zerocost_audit_outbox_pending` (pending events observed after this process's last drain) and `zerocost_audit_backpressure_refusals_total`. These are process-local and observational, with no reservation ids, contents or paths. A metric is not audit history.
+
+## M08.3 operator diagnostics and safe maintenance
+
+Operator procedures, the JSON contract and the backup method are in [OPERATIONS](OPERATIONS.md). This section covers the design.
+
+### Doctor
+
+- **Entry point:** `python -m zerocost_gateway.doctor [--json] [--skip-integrity]` (`doctor.py`) is a thin CLI around `diagnostics/checks.py`. It builds `Settings` from the environment; a validation error becomes a `configuration.settings` ERROR that names the offending settings only, never their values.
+- **Checks:** `run(settings, now=...)` evaluates five components in a fixed order: configuration, evidence, quota, storage, audit. Each component runs inside `_guarded`: a `GatewayError` becomes `<component>.unavailable` (ERROR), and any other exception becomes `<component>.internal_error` (ERROR, `internal_failure: true`, exit code 3) without its message. One failing component never hides the others.
+- **Result:** every check has a status (OK, WARNING, ERROR, DISABLED, NOT_APPLICABLE, NOT_VERIFIED) and a basis (`local_fact`, `owner_attested`, `recorded_evidence`, `not_verified`). The summary status is the worst status present; NOT_VERIFIED, DISABLED and NOT_APPLICABLE never raise it above OK. Output is bounded (at most 64 targets and 32 limits per target are listed; the rest are counted).
+- **Evidence:** registry targets are evaluated by the authoritative `security.guard.enforce_registry`; a legacy single target by `guard.enforce`. The doctor reuses the guard's decision and adds the validity window. It never renews evidence, and provider-side truth is always NOT_VERIFIED.
+
+### Read-only interfaces
+
+The doctor and the read-only `quotas.admin` commands use only these paths:
+
+- **Quota ledger:** `QuotaRepository(read_only=True)` opens the file with SQLite `mode=ro` and skips initialization, recovery and pruning.
+  - `inspect()` runs SELECT statements and an optional `PRAGMA quick_check`. It returns the schema, states, expired leases, held dispatch locks, cooldowns and a bounded list of unresolved rows.
+  - `reservation(rid)` describes one reservation.
+  - `lock_held(rid)` opens an existing execution-lock file and probes it with a non-blocking `flock`; it never creates the file.
+- **Availability:** `manager_for(read_only=True)` with the repository clock pinned to the doctor's `now`. `_availability` gained presentation-only fields: `window`, plus `earliest_release_at` and `full_release_at` for rolling windows. They are computed from the same counted rows, and enforcement does not read them.
+- **Protected storage:** `ProtectedStore(read_only=True)` uses `files.check_open_only`, which applies the path, ancestor, owner and mode checks but creates nothing. It opens with `mode=ro`, verifies the application id, version and key binding, runs `quick_check`, and refuses every write transaction (`StorageUnavailableError("read_only")`). Only statistics are read; nothing is decrypted.
+- **Audit database:** the open-only `AuditStore` (read-only or `create=False`) now also uses `check_open_only`. This fixes an M08.2 gap: the read-only audit CLI accepted a group-accessible directory that the gateway refuses.
+
+The doctor never constructs `QuotaManager` for writing, `AuditDelivery`, a provider adapter or a credential resolver, and imports no provider SDK or HTTP client (verified in a subprocess).
+
+### Recovery
+
+`python -m zerocost_gateway.quotas.admin` (`quotas/admin.py`):
+
+- **Read-only commands:** `unresolved` and `preview` use the read-only repository. `preview` reports the operation, whether it is permitted, the refusal reason and the expected change.
+- **`recover-orphans --confirm RECOVER_ORPHANED_DISPATCHES`:** calls the existing M05 `recover_orphaned_dispatches` path. Expired-lease DISPATCHED reservations become UNKNOWN with conservative charges.
+- **`release-slot --reservation ID --confirm CONFIRMED_TERMINAL_PROVIDER_REQUEST`:** calls `QuotaRepository.release_concurrent_marker`, which in one `BEGIN IMMEDIATE` transaction:
+  - revalidates the reservation (exists, UNKNOWN, holds a concurrent slot, no live gateway work);
+  - takes the reservation's execution lock without blocking (a held lock means `in_progress`);
+  - clears `inflight` with a guarded `UPDATE` (rowcount must be 1).
+
+  The state, charges and window membership are unchanged: the conservative UNKNOWN accounting stays until the window releases it. On a v5 ledger with active coverage, the M08.2 trigger records the change as `concurrent_marker_cleared`. Concurrent attempts succeed exactly once. Refusals raise `QuotaRecoveryRefused` (HTTP-style 409, enumerated reasons) and change nothing.
+- **Writers:** both writing commands refuse a missing ledger and any schema other than 4 or 5. They never migrate.

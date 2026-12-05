@@ -140,11 +140,12 @@ class AuditStore:
         )
         try:
             if read_only or not create:
-                files.check_ancestors(Path(path).parent)
-                files.check_existing(path)
-                if not os.path.isfile(path):
+                # M08.3: the same rules as the gateway's own opening (``prepare``),
+                # including a private owned directory, without creating anything.
+                if not os.path.lexists(path):
+                    files.check_ancestors(Path(path).parent)
                     raise AuditError("database_missing")
-                self.path = path
+                self.path = files.check_open_only(path, quota_database=quota_database)
             else:
                 self.path = files.prepare(path, quota_database=quota_database)
         except StorageUnavailableError as exc:

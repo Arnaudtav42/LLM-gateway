@@ -25,6 +25,7 @@ from zerocost_gateway.domain.errors import (
     LocalQuotaExhausted,
     QuotaConfigurationError,
     QuotaPersistenceError,
+    QuotaRecoveryRefused,
 )
 from zerocost_gateway.quotas import outbox
 from zerocost_gateway.quotas.windows import bounds
@@ -404,6 +405,10 @@ class QuotaRepository:
                 (limit.id,),
             ).fetchall()
             used = reserved = unknown = 0
+            # M08.3 (presentation only): event times of finalized usage still inside a
+            # rolling window, to tell the earliest partial release from a full release.
+            events = []
+            in_flight = False
             for row in rows:
                 state = row["state"]
                 if state in {"RELEASED", "EXPIRED"}:
@@ -417,6 +422,7 @@ class QuotaRepository:
                 # In-flight reservations carry into every new window until finalized.
                 if state in {"RESERVED", "DISPATCHED"}:
                     reserved += row["reserved"]
+                    in_flight = True
                     continue
                 event = max(row["created"], row["ended"] or row["created"])
                 if start is not None and event < start.timestamp():
@@ -426,8 +432,10 @@ class QuotaRepository:
                 if state == "UNKNOWN":
                     reserved += row["reserved"]
                     unknown += row["reserved"]
+                    events.append(event)
                 elif state == "COMMITTED":
                     used += row["consumed"]
+                    events.append(event)
             cooldown = conn.execute(
                 "SELECT until FROM cooldowns WHERE scope_id=?", (limit.scope_id,)
             ).fetchone()
@@ -442,10 +450,17 @@ class QuotaRepository:
                 next_time = now
             if next_time is not None and cooling:
                 next_time = max(next_time, datetime.fromtimestamp(cooldown[0], timezone.utc))
+            earliest_release = full_release = None
+            if limit.window.type == "rolling" and events:
+                span = limit.window.duration_seconds
+                earliest_release = datetime.fromtimestamp(min(events) + span, timezone.utc)
+                if not in_flight:  # in-flight work has no known end
+                    full_release = datetime.fromtimestamp(max(events) + span, timezone.utc)
             details.append(
                 {
                     "limit_id": limit.id,
                     "metric": limit.metric,
+                    "window": limit.window.type,
                     "capacity": limit.capacity,
                     "used": used,
                     "reserved": reserved,
@@ -454,6 +469,10 @@ class QuotaRepository:
                     "required": demand[limit.id],
                     "available": not cooling and quota_available,
                     "reset_at": end.isoformat() if end else None,
+                    "earliest_release_at": (
+                        earliest_release.isoformat() if earliest_release else None
+                    ),
+                    "full_release_at": full_release.isoformat() if full_release else None,
                     "next_eligible_at": next_time.isoformat() if next_time else None,
                     "cooldown_until": (
                         datetime.fromtimestamp(cooldown[0], timezone.utc).isoformat()
@@ -642,6 +661,181 @@ class QuotaRepository:
                     inflight=True,
                     quantities=outbox.quantities(conn, row[0]),
                 )
+
+    # --- M08.3 operator inspection and recovery ---------------------------------------
+
+    @staticmethod
+    def _check_id(reservation_id):
+        if (
+            not isinstance(reservation_id, str)
+            or len(reservation_id) != 32
+            or any(c not in "0123456789abcdef" for c in reservation_id)
+        ):
+            raise QuotaRecoveryRefused("invalid_reservation_id")
+
+    def lock_held(self, reservation_id) -> bool:
+        """Whether a local worker holds this reservation's execution lock (never creates it).
+
+        Probed only for DISPATCHED and UNKNOWN rows, whose worker (if any) acquired the
+        lock before dispatch, so the momentary probe cannot block a new dispatch.
+        """
+        self._check_id(reservation_id)
+        path = Path(self.path).parent / ".quota-locks" / reservation_id
+        try:
+            lock_file = path.open("rb")
+        except FileNotFoundError:
+            return False
+        with lock_file:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            return False
+
+    def _held_dispatches(self, conn) -> int:
+        return sum(
+            self.lock_held(row[0])
+            for row in conn.execute("SELECT id FROM reservations WHERE state='DISPATCHED'")
+        )
+
+    def inspect(self, *, integrity=True, unresolved_limit=0) -> dict:
+        """Read-only ledger facts for diagnostics.
+
+        Never recovers, expires, cleans up, pins definitions, renews evidence or writes
+        the clock: only ``SELECT`` statements and ``PRAGMA quick_check`` in one read
+        transaction. Use with ``read_only=True`` (SQLite ``mode=ro``).
+        """
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN")
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                tables = {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                if version > outbox.AUDIT_SCHEMA_VERSION or "reservations" not in tables:
+                    return {"schema_version": version, "supported": False}
+                now = self.clock().timestamp()
+                last = conn.execute("SELECT last_time FROM metadata WHERE id=1").fetchone()
+                states = {}
+                for state, inflight, count, oldest in conn.execute(
+                    "SELECT state,inflight,count(*),min(created) FROM reservations "
+                    "GROUP BY state,inflight"
+                ):
+                    item = states.setdefault(
+                        state, {"count": 0, "with_concurrent_slot": 0, "oldest_created": None}
+                    )
+                    item["count"] += count
+                    if inflight:
+                        item["with_concurrent_slot"] += count
+                    if item["oldest_created"] is None or oldest < item["oldest_created"]:
+                        item["oldest_created"] = oldest
+                expired_leases = conn.execute(
+                    "SELECT count(*) FROM reservations WHERE state='RESERVED' AND expires<=?",
+                    (now,),
+                ).fetchone()[0]
+                cooldowns = {}
+                for name, table in (("scope", "cooldowns"), ("target", "target_cooldowns")):
+                    count, until = conn.execute(
+                        f"SELECT count(*),max(until) FROM {table} WHERE until>?", (now,)
+                    ).fetchone()
+                    cooldowns[name] = {"active": count, "latest_until": until}
+                unresolved = []
+                if unresolved_limit:
+                    unresolved = [
+                        dict(row)
+                        for row in conn.execute(
+                            "SELECT id,state,inflight,created,ended,expires FROM reservations "
+                            "WHERE state IN ('RESERVED','DISPATCHED','UNKNOWN') "
+                            "ORDER BY created LIMIT ?",
+                            (unresolved_limit,),
+                        )
+                    ]
+                held = self._held_dispatches(conn)
+                check = conn.execute("PRAGMA quick_check").fetchone()[0] if integrity else None
+                return {
+                    "schema_version": version,
+                    "supported": True,
+                    "audit_schema": outbox.has_schema(conn),
+                    "integrity": None if check is None else check == "ok",
+                    "last_ledger_time": last[0] if last else None,
+                    "clock_behind_ledger": bool(last and now < last[0]),
+                    "states": states,
+                    "expired_leases": expired_leases,
+                    "held_dispatch_locks": held,
+                    "cooldowns": cooldowns,
+                    "unresolved": unresolved,
+                }
+        except (sqlite3.Error, OSError):
+            raise QuotaPersistenceError() from None
+
+    def reservation(self, reservation_id) -> dict | None:
+        """Read-only state and quantities of one reservation (``None`` if absent)."""
+        self._check_id(reservation_id)
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN")
+                row = conn.execute(
+                    "SELECT id,state,inflight,created,expires,ended FROM reservations WHERE id=?",
+                    (reservation_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                result = dict(row)
+                result["quantities"] = outbox.quantities(conn, reservation_id)
+                result["audit_active"] = outbox.is_active(conn)
+                result["held_dispatch_locks"] = self._held_dispatches(conn)
+                result["lock_held"] = (
+                    self.lock_held(reservation_id)
+                    if row["state"] in {"DISPATCHED", "UNKNOWN"}
+                    else False
+                )
+                return result
+        except (sqlite3.Error, OSError):
+            raise QuotaPersistenceError() from None
+
+    def release_concurrent_marker(self, reservation_id) -> None:
+        """Release only the concurrent slot of one UNKNOWN reservation (M05 step 5).
+
+        The exact change the documented manual SQL made (``inflight`` 1 -> 0; state,
+        ``ended``, amounts and windows unchanged), revalidated in one ``BEGIN IMMEDIATE``
+        transaction: the reservation must exist, be UNKNOWN and hold a slot; no local
+        worker may hold its execution lock, and no DISPATCHED reservation may have a held
+        lock (a running gateway). When audit coverage is active, the v5 trigger records
+        ``concurrent_marker_cleared`` in the same transaction (an event claimed at
+        admission). The operator remains responsible for the provider-side evidence.
+        """
+        self._check_id(reservation_id)
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._time(conn, write=False)  # refuses a clock behind the ledger
+                row = conn.execute(
+                    "SELECT state,inflight FROM reservations WHERE id=?", (reservation_id,)
+                ).fetchone()
+                if row is None:
+                    raise QuotaRecoveryRefused("not_found")
+                if row["state"] != "UNKNOWN":
+                    raise QuotaRecoveryRefused("not_unknown")
+                if not row["inflight"]:
+                    raise QuotaRecoveryRefused("no_concurrent_slot")
+                if self._held_dispatches(conn):
+                    raise QuotaRecoveryRefused("gateway_active")
+                try:
+                    with self.execution_lock(reservation_id):
+                        changed = conn.execute(
+                            "UPDATE reservations SET inflight=0 "
+                            "WHERE id=? AND state='UNKNOWN' AND inflight=1",
+                            (reservation_id,),
+                        ).rowcount
+                except BlockingIOError:
+                    raise QuotaRecoveryRefused("in_progress") from None
+                if changed != 1:
+                    raise QuotaRecoveryRefused("no_concurrent_slot")
+                conn.commit()
+        except (sqlite3.Error, OSError):
+            raise QuotaPersistenceError() from None
 
     @contextmanager
     def execution_lock(self, reservation_id):

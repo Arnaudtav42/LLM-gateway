@@ -26,6 +26,12 @@ WAL, freelist and filesystem overhead are larger and are not bounded by it.
 Administration (M07.4): ``list_entries``, ``delete_entry`` and ``purge`` are scoped to one
 principal and read metadata only (never ciphertext or fingerprints). They delete rows, never
 files. ``create=False`` opens an existing store only and never creates one.
+
+Diagnostics (M08.3): ``read_only=True`` opens an existing store with SQLite ``mode=ro``
+after the same filesystem checks, without creating, preparing or repairing anything and
+without any write transaction (no WAL switch, no ``BEGIN IMMEDIATE``). The key binding is
+still verified (a wrong key raises ``StorageKeyError``); ``stats`` works, every write
+method is refused, and nothing is decrypted.
 """
 
 import hmac
@@ -34,6 +40,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing
+from pathlib import Path
 
 from zerocost_gateway.domain.contracts import is_reserved_mock_alias
 from zerocost_gateway.storage import files
@@ -120,23 +127,37 @@ class ProtectedStore:
         clock=_now,
         timeout=3.0,
         create=True,
+        read_only=False,
     ):
         if not isinstance(keys, StorageKeys):
             raise StorageUnavailableError()
         self.keys, self.clock, self.timeout = keys, clock, timeout
         self.ttl = {"exact_cache": cache_ttl_seconds, "recording": recording_retention_seconds}
         self.max_entry_bytes, self.budget_bytes = max_entry_bytes, budget_bytes
-        self.create = create
-        self.path = files.prepare(str(path), quota_database=quota_database)
+        self.read_only = read_only
+        self.create = create and not read_only
         self.database_id = None
-        self._initialize()
+        if read_only:
+            self.path = files.check_open_only(str(path), quota_database=quota_database)
+            self._initialize_read_only()
+        else:
+            self.path = files.prepare(str(path), quota_database=quota_database)
+            self._initialize()
         self.cipher = self.keys.for_database(self.database_id)
 
     # --- database -------------------------------------------------------------------
 
     def _connect(self):
         files.check_existing(self.path)
-        conn = sqlite3.connect(self.path, timeout=self.timeout, isolation_level=None)
+        if self.read_only:
+            conn = sqlite3.connect(
+                Path(self.path).as_uri() + "?mode=ro",
+                uri=True,
+                timeout=self.timeout,
+                isolation_level=None,
+            )
+        else:
+            conn = sqlite3.connect(self.path, timeout=self.timeout, isolation_level=None)
         conn.execute(f"PRAGMA busy_timeout={int(self.timeout * 1000)}")
         conn.execute("PRAGMA trusted_schema=OFF")
         return conn
@@ -184,6 +205,27 @@ class ProtectedStore:
         except (sqlite3.Error, OSError):
             raise StorageUnavailableError("database") from None
 
+    def _initialize_read_only(self):
+        try:
+            with closing(self._connect()) as conn:
+                application = conn.execute("PRAGMA application_id").fetchone()[0]
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if application != APPLICATION_ID:
+                    raise StorageUnavailableError(
+                        "database" if application == 0 and version == 0 else "foreign_database"
+                    )
+                if version != SCHEMA_VERSION:
+                    raise StorageUnavailableError("unsupported_schema")
+                conn.execute("BEGIN")
+                self.database_id = self._verify_binding(conn)
+                conn.commit()
+                if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise StorageUnavailableError("integrity_check")
+        except StorageError:
+            raise
+        except (sqlite3.Error, OSError):
+            raise StorageUnavailableError("database") from None
+
     def _verify_binding(self, conn):
         """Fail closed unless this database was created under the configured master key."""
         try:
@@ -205,6 +247,8 @@ class ProtectedStore:
         return database_id
 
     def _transaction(self, operation, *, write):
+        if write and self.read_only:
+            raise StorageUnavailableError("read_only")
         try:
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")

@@ -95,6 +95,34 @@ def check_existing(path: str):
         _check_owned_private(info, directory=False)
 
 
+def check_open_only(path_text: str, *, quota_database: str | None = None) -> str:
+    """Validate an existing database for read-only opening; never creates or repairs.
+
+    The same rules as ``prepare`` (canonical path, safe ancestors, private owned directory,
+    private owned database and sidecars, no symlink), without any filesystem change.
+    """
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        raise StorageUnavailableError("platform")
+    path = check_path(path_text, quota_database=quota_database)
+    directory = Path(path).parent
+    try:
+        check_ancestors(directory)
+        info = os.lstat(directory)
+        if stat.S_ISLNK(info.st_mode):
+            raise StorageUnavailableError("unsafe_path")
+        _check_owned_private(info, directory=True)
+        check_existing(path)
+        if not os.path.isfile(path):
+            raise StorageUnavailableError("database")
+    except StorageUnavailableError:
+        raise
+    except FileNotFoundError:
+        raise StorageUnavailableError("database") from None
+    except OSError:
+        raise StorageUnavailableError("unsafe_path") from None
+    return path
+
+
 def prepare(path_text: str, *, quota_database: str | None = None) -> str:
     """Make the database path usable, refusing (never repairing) anything unsafe."""
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):

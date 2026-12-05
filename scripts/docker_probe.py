@@ -686,6 +686,138 @@ def audit():
     )
 
 
+def doctor():
+    """M08.3: read-only doctor and UNKNOWN slot recovery, in child processes, on tmpfs.
+
+    Synthetic ledger and policy only; no provider, credential or registry.
+    """
+    import hashlib
+    import subprocess
+    import uuid
+
+    from zerocost_gateway.quotas.models import QuotaLimit
+    from zerocost_gateway.quotas.repository import QuotaRepository
+
+    work = "/tmp/zcgw-doctor"
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    base_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "ZEROCOST_GATEWAY_API_KEY": "synthetic-doctor-key",
+    }
+
+    def run(module, *argv, env):
+        result = subprocess.run(
+            [sys.executable, "-m", module, *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if "Traceback" in result.stderr or "synthetic-doctor-key" in result.stdout:
+            fail(f"{module} output is not sanitized")
+        return result
+
+    mock = run(
+        "zerocost_gateway.doctor",
+        "--json",
+        env={**base_env, "ZEROCOST_QUOTA_DATABASE": f"{work}/mock.sqlite3"},
+    )
+    if mock.returncode != 0 or json.loads(mock.stdout)["summary"]["status"] != "OK":
+        fail("the MOCK doctor is not healthy")
+    if os.path.exists(f"{work}/mock.sqlite3"):
+        fail("the MOCK doctor created a quota database")
+    limits = [
+        {
+            "id": f"doctor-{metric.lower()}",
+            "scope_id": "doctor",
+            "metric": metric,
+            "capacity": 100,
+            "window": window,
+            "accounting_basis": "actual",
+            "source": "local",
+            "allow_estimates": metric == "TOKENS",
+            "enabled": True,
+        }
+        for metric, window in (
+            ("REQUESTS", {"type": "rolling", "duration_seconds": 3600}),
+            ("TOKENS", {"type": "rolling", "duration_seconds": 3600}),
+            ("CONCURRENT_REQUESTS", {"type": "concurrent"}),
+        )
+    ]
+    policy = f"{work}/policy.yaml"
+    with open(policy, "w") as handle:
+        json.dump({"quota_limits": limits}, handle)
+    parsed = [QuotaLimit.model_validate(item) for item in limits]
+    ledger = f"{work}/quotas.sqlite3"
+    repo = QuotaRepository(ledger)
+    rid = repo.reserve(parsed, {item.id: 1 for item in parsed}, uuid.uuid4().hex)
+    with repo.execution_lock(rid):
+        repo.dispatch(rid)
+        repo.finish(rid, parsed, None, unknown=True, inflight=True)
+    live_env = {
+        **base_env,
+        "ZEROCOST_EXECUTION_MODE": "live",
+        "ZEROCOST_LIVE_INFERENCE_ENABLED": "true",
+        "ZEROCOST_QUOTA_DATABASE": ledger,
+        "ZEROCOST_QUOTA_POLICY_FILE": policy,
+        "ZEROCOST_QUOTA_SCOPE_IDS": '["doctor"]',
+        "ZEROCOST_QUOTA_SCOPES_VERIFIED": "true",
+        "ZEROCOST_PUBLIC_MODEL": "doctor-model",
+        "ZEROCOST_PROVIDER_ID": "groq",
+    }
+
+    def digest():
+        with open(ledger, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+
+    before = digest()
+    live = run("zerocost_gateway.doctor", "--json", env=live_env)
+    report = json.loads(live.stdout)
+    checks = {item["id"]: item for item in report["checks"]}
+    if live.returncode != 2 or checks["evidence.doctor-model"]["status"] != "ERROR":
+        fail("the doctor did not refuse the unauthorized synthetic target")
+    if checks["quota.reservations"]["details"]["unknown_with_concurrent_slot"] != 1:
+        fail("the doctor did not report the UNKNOWN slot")
+    if checks["evidence.provider_side"]["status"] != "NOT_VERIFIED" or digest() != before:
+        fail("the doctor claimed provider facts or changed the ledger")
+    preview = run("zerocost_gateway.quotas.admin", "preview", "--reservation", rid, env=live_env)
+    if preview.returncode != 0 or not json.loads(preview.stdout)["permitted_now"]:
+        fail("the recovery preview failed")
+    if digest() != before:
+        fail("the recovery preview changed the ledger")
+    unconfirmed = run(
+        "zerocost_gateway.quotas.admin",
+        "release-slot",
+        "--reservation",
+        rid,
+        "--confirm",
+        "yes",
+        env=live_env,
+    )
+    if unconfirmed.returncode != 2 or digest() != before:
+        fail("an unconfirmed recovery was not refused")
+    released = run(
+        "zerocost_gateway.quotas.admin",
+        "release-slot",
+        "--reservation",
+        rid,
+        "--confirm",
+        "CONFIRMED_TERMINAL_PROVIDER_REQUEST",
+        env=live_env,
+    )
+    with sqlite3.connect(ledger) as db:
+        state = db.execute("SELECT state,inflight FROM reservations").fetchone()
+        reserved = db.execute("SELECT sum(reserved) FROM entries").fetchone()[0]
+    if released.returncode != 0 or state != ("UNKNOWN", 0) or reserved != 3:
+        fail("the recovery did not release only the concurrent slot")
+    print(
+        "doctor: MOCK healthy and creates nothing; LIVE diagnosis read-only (ledger bytes "
+        "unchanged, provider facts NOT_VERIFIED); UNKNOWN slot released by the recovery CLI, "
+        "amounts still charged"
+    )
+
+
 def complete(instance):
     from zerocost_gateway.domain.contracts import CompletionRequest
 
@@ -789,6 +921,8 @@ if __name__ == "__main__":
         exact_cache()
     elif command == "audit":
         audit()
+    elif command == "doctor":
+        doctor()
     elif command == "reserve":
         reserve()
     elif command == "verify" and len(sys.argv) == 3:
@@ -796,6 +930,6 @@ if __name__ == "__main__":
     else:
         fail(
             "usage: runtime <key> | mock <key> | metrics <key> | storage | record_replay"
-            " | exact_cache | audit"
+            " | exact_cache | audit | doctor"
             " | reserve | verify <id>"
         )
