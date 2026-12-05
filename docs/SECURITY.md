@@ -209,3 +209,24 @@ Design: [ARCHITECTURE](ARCHITECTURE.md#m082-durable-quota-audit-history).
   - the evidence guard uses the real wall clock; an injected `now` (tests and examples only; the CLI has no clock option) changes quota times, not evidence decisions;
   - the operator, not the gateway, attests that a provider request reached a terminal state before `release-slot`;
   - backups and restores can make the ledger under-count recent usage, rewind the storage counter or diverge from audit history (see OPERATIONS).
+
+## M08.4 failure-path guarantees and limits
+
+- **Fail closed under failure:**
+  - a ledger that is locked beyond its bounded timeout, read-only, corrupt, of a future schema, or whose clock is behind refuses before any provider call;
+  - a ledger that fails at reconciliation never releases or commits the attempt, and never retries it.
+- **No silent zero:** lost responses, killed processes and lost reconciliations end UNKNOWN, with the admission estimate charged and the concurrent slot kept. Recovery can free only the slot, never the charge.
+- **No retry, no fallback** from audit, metrics, storage or ledger failures. Tested with real process kills and real SQLite locks.
+- **Sanitization:** synthetic sentinels in provider exceptions, ledger SQLite errors and audit destination failures never reach:
+  - responses;
+  - logs;
+  - CLI output;
+  - metrics;
+  - the outbox, audit status or doctor report.
+
+  Neither do keys, prompts, accounts, paths or request fingerprints.
+- **Limits:**
+  - rollback detection is relative to the last committed ledger time;
+  - host clock steps cause brief fail-closed refusals;
+  - locks are single-host;
+  - physical disk failure (full, I/O error, power loss) is NOT_VERIFIED. If the ledger cannot write, reconciliation is not guaranteed, and the gateway refuses rather than pretend.

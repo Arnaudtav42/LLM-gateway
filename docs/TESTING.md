@@ -175,3 +175,42 @@ M06.1 adds `tests/integration/test_gemini_continuation.py` and `tests/unit/test_
   - **example:** `examples/doctor_offline.py` passes its 15 steps in a clean subprocess and refuses any `ZEROCOST_*` variable.
 - **Unchanged:** the 1033 earlier tests (the M08.2 baseline) are kept, and no assertion was weakened.
 - **Docker:** `scripts/validate_docker.sh` step 12/14 runs the doctor (MOCK, then LIVE on a synthetic ledger with an UNKNOWN slot) and the recovery CLI on tmpfs inside the `--network none` image. It checks that nothing is created or changed by read-only commands and that `release-slot` keeps the reservation UNKNOWN and charged.
+
+## M08.4 reliability tests
+
+- **`tests/integration/test_reliability_m08.py`** (31 tests). Synthetic data, injected clocks, temporary files; sockets denied in the test process and in every child process.
+- **Process interruption:** real SIGKILL at points the child announces on stdout, with pipes as barriers. No sleeps are used for coordination.
+- **Coverage:**
+  - **clock:**
+    - the observed 55.754 ms step before dispatch and after dispatch;
+    - restart with the clock behind;
+    - expired evidence with a step;
+    - a deterministic cross-process check that a commit between the snapshot and the clock read is not a false rollback (fails under the reversed-order mutation);
+    - a 4-writer, 3-reader stress run on a global strictly increasing clock;
+  - **recovery:**
+    - `gateway_active` against another process's held lock (fails if the check is removed);
+    - startup and admission refused within the bound while recovery holds the ledger;
+    - recovery killed before commit; recovery committed;
+    - two recovery processes (5 rounds);
+    - recovery with the audit destination down;
+  - **gateway process killed** before dispatch, at the provider, before reconciliation and after reconciliation, then restarted;
+  - **SQLite:**
+    - real lock contention at admission and at reconciliation;
+    - read-only, corrupt and future-schema ledgers;
+    - activation killed inside its transaction;
+  - **audit:**
+    - activation committed with an unusable destination;
+    - deactivation killed before and after commit;
+    - coverage markers at destination capacity;
+    - end delivered but not acknowledged;
+    - saturated outbox and destination with mandatory reconciliation, slot recovery and deferred pruning;
+  - **metrics:** collector failure during complete and interrupted streams, with audit;
+  - **sanitization:** sentinels across all failure paths;
+  - **example:** `examples/reliability_offline.py`, 15 steps, refuses `ZEROCOST_*` variables.
+- **Harness:** `tests/conftest.py::host_clock_steps_isolated` (see ARCHITECTURE, M08.4).
+- **Repetition:**
+  - the file passed 10 of 10 runs;
+  - 5 existing concurrency tests passed 10 of 10 runs;
+  - `test_virtual_client_compat.py` passed 20 of 20 runs;
+  - the full suite passes under umask 0077.
+- **Docker:** `scripts/validate_docker.sh` step 13/15 SIGKILLs a worker after dispatch inside the `--network none` image. It then recovers the worker as UNKNOWN, releases the slot with the CLI (charges unchanged) and refuses a 55.754 ms backward clock step.

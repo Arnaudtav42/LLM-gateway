@@ -762,3 +762,26 @@ The doctor never constructs `QuotaManager` for writing, `AuditDelivery`, a provi
 
   The state, charges and window membership are unchanged: the conservative UNKNOWN accounting stays until the window releases it. On a v5 ledger with active coverage, the M08.2 trigger records the change as `concurrent_marker_cleared`. Concurrent attempts succeed exactly once. Refusals raise `QuotaRecoveryRefused` (HTTP-style 409, enumerated reasons) and change nothing.
 - **Writers:** both writing commands refuse a missing ledger and any schema other than 4 or 5. They never migrate.
+
+## M08.4 reliability boundaries
+
+M08.4 changed no production code. It verified, with actual process interruption where relevant, the failure boundaries below. Details and the acceptance matrix are in [M08_4_VALIDATION_REPORT](milestones/M08_4_VALIDATION_REPORT.md).
+
+- **Ledger clock:** `_time` is the only writer of `metadata.last_time`.
+  - Write transactions sample the clock after `BEGIN IMMEDIATE`. Read transactions establish their snapshot before the clock read.
+  - A clock behind the last committed time is refused (`QuotaPersistenceError`, HTTP 503) at every operation, also after restart.
+  - A refusal before dispatch makes no provider call. The reservation stays RESERVED until its lease expires, then becomes EXPIRED without charge.
+  - A refusal at reconciliation leaves the attempt DISPATCHED. Admission recovery later makes it UNKNOWN with its estimate charged.
+  - Detection is relative to the last committed time.
+- **Process death:** every lifecycle point has a defined, conservative state.
+
+  | Death point | State |
+  |---|---|
+  | Before dispatch | RESERVED |
+  | At the provider, or before reconciliation | DISPATCHED, then UNKNOWN with the slot kept |
+  | After reconciliation | COMMITTED |
+
+  The OS releases the execution lock, and the next admission (or `quotas.admin recover-orphans`) recovers the orphan. Nothing is retried.
+- **Recovery locking:** `release_concurrent_marker` holds the ledger write lock from validation to commit. Startup, admission and dispatch wait for it (bounded) and cannot interleave. A killed recovery changes nothing.
+- **Audit capacity:** permanent coverage markers count toward `ZEROCOST_AUDIT_MAX_EVENTS`. When they fill the destination, delivery stops (`destination_full`) and backpressure follows. Nothing is deleted.
+- **Test harness:** `tests/conftest.py::host_clock_steps_isolated` gives in-process tests that use the *default* ledger clock a non-decreasing wall clock, so a host NTP step cannot fail tests that are not about clocks. Production keeps `utc_now`, and clock tests inject their own clocks.

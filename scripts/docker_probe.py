@@ -818,6 +818,129 @@ def doctor():
     )
 
 
+def reliability():
+    """M08.4: a gateway worker killed after dispatch, conservative restart, safe recovery.
+
+    Child processes on tmpfs with a synthetic ledger only; SIGKILL is real (no cleanup
+    runs in the child). The backward clock uses an injected clock (never the system's).
+    """
+    import signal
+    import subprocess
+    import uuid
+    from datetime import datetime, timedelta, timezone
+
+    from zerocost_gateway.domain.errors import QuotaPersistenceError
+    from zerocost_gateway.quotas.models import QuotaLimit
+    from zerocost_gateway.quotas.repository import QuotaRepository
+
+    work = "/tmp/zcgw-reliability"
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    ledger = f"{work}/quotas.sqlite3"
+    child = (
+        "import sys, uuid\n"
+        "from zerocost_gateway.quotas.models import QuotaLimit\n"
+        "from zerocost_gateway.quotas.repository import QuotaRepository\n"
+        "window = {'type': 'rolling', 'duration_seconds': 3600}\n"
+        "limits = tuple(QuotaLimit.model_validate({'id': i, 'scope_id': 'rel', 'metric': m,"
+        " 'capacity': 100, 'window': w, 'accounting_basis': 'actual', 'source': 'local',"
+        " 'enabled': True, 'allow_estimates': m == 'TOKENS'}) for i, m, w in"
+        " (('r', 'REQUESTS', window), ('t', 'TOKENS', window),"
+        " ('c', 'CONCURRENT_REQUESTS', {'type': 'concurrent'})))\n"
+        "repo = QuotaRepository(sys.argv[1])\n"
+        "rid = repo.reserve(limits, {'r': 1, 't': 10, 'c': 1}, uuid.uuid4().hex)\n"
+        "with repo.execution_lock(rid):\n"
+        "    repo.dispatch(rid)\n"
+        "    print('dispatched', flush=True)\n"
+        "    sys.stdin.read()\n"
+    )
+    worker = subprocess.Popen(
+        [sys.executable, "-c", child, ledger],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")},
+    )
+    if worker.stdout.readline().strip() != b"dispatched":
+        fail("the reliability worker did not dispatch")
+    worker.send_signal(signal.SIGKILL)
+    if worker.wait(60) != -signal.SIGKILL:
+        fail("the reliability worker was not killed")
+    with sqlite3.connect(ledger) as db:
+        rid, state = db.execute("SELECT id,state FROM reservations").fetchone()
+    if state != "DISPATCHED":
+        fail("a killed dispatch was not left DISPATCHED")
+    limits = [
+        QuotaLimit.model_validate(
+            {
+                "id": i,
+                "scope_id": "rel",
+                "metric": m,
+                "capacity": 100,
+                "window": w,
+                "accounting_basis": "actual",
+                "source": "local",
+                "enabled": True,
+                "allow_estimates": m == "TOKENS",
+            }
+        )
+        for i, m, w in (
+            ("r", "REQUESTS", {"type": "rolling", "duration_seconds": 3600}),
+            ("t", "TOKENS", {"type": "rolling", "duration_seconds": 3600}),
+            ("c", "CONCURRENT_REQUESTS", {"type": "concurrent"}),
+        )
+    ]
+    restarted = QuotaRepository(ledger)  # a new process after the crash
+    restarted.recover()
+    with sqlite3.connect(ledger) as db:
+        state = db.execute("SELECT state,inflight FROM reservations").fetchone()
+        charged = db.execute("SELECT limit_id,reserved,consumed FROM entries ORDER BY 1").fetchall()
+    if state != ("UNKNOWN", 1) or any(c is not None or r <= 0 for _, r, c in charged):
+        fail("the killed dispatch was not recovered as a conservative UNKNOWN charge")
+    released = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "zerocost_gateway.quotas.admin",
+            "release-slot",
+            "--reservation",
+            rid,
+            "--confirm",
+            "CONFIRMED_TERMINAL_PROVIDER_REQUEST",
+        ],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "ZEROCOST_GATEWAY_API_KEY": "synthetic-reliability-key",
+            "ZEROCOST_QUOTA_DATABASE": ledger,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    with sqlite3.connect(ledger) as db:
+        state = db.execute("SELECT state,inflight FROM reservations").fetchone()
+        after = db.execute("SELECT limit_id,reserved,consumed FROM entries ORDER BY 1").fetchall()
+        (last,) = db.execute("SELECT last_time FROM metadata WHERE id=1").fetchone()
+    if released.returncode != 0 or state != ("UNKNOWN", 0) or after != charged:
+        fail("the recovery did not release only the slot of the UNKNOWN reservation")
+    behind = datetime.fromtimestamp(last, timezone.utc) - timedelta(microseconds=55754)
+    try:
+        QuotaRepository(ledger, clock=lambda: behind).reserve(
+            limits, {"r": 1, "t": 10, "c": 1}, uuid.uuid4().hex
+        )
+    except QuotaPersistenceError:
+        pass
+    else:
+        fail("a backward clock step was accepted by the ledger")
+    with sqlite3.connect(ledger) as db:
+        if db.execute("SELECT count(*) FROM reservations").fetchone()[0] != 1:
+            fail("a refused reservation changed the ledger")
+    print(
+        "reliability: SIGKILLed dispatch left DISPATCHED, recovered as UNKNOWN with its "
+        "estimate charged; slot released by the CLI, charges unchanged; a 55.754 ms "
+        "backward clock step refused without writing"
+    )
+
+
 def complete(instance):
     from zerocost_gateway.domain.contracts import CompletionRequest
 
@@ -923,6 +1046,8 @@ if __name__ == "__main__":
         audit()
     elif command == "doctor":
         doctor()
+    elif command == "reliability":
+        reliability()
     elif command == "reserve":
         reserve()
     elif command == "verify" and len(sys.argv) == 3:
@@ -930,6 +1055,6 @@ if __name__ == "__main__":
     else:
         fail(
             "usage: runtime <key> | mock <key> | metrics <key> | storage | record_replay"
-            " | exact_cache | audit | doctor"
+            " | exact_cache | audit | doctor | reliability"
             " | reserve | verify <id>"
         )

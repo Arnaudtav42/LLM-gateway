@@ -171,6 +171,10 @@ env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/doctor_offline.py   # 
 
 `release-slot` frees only the concurrent slot of an UNKNOWN reservation; its conservative charge stays until the window releases it. See [OPERATIONS](docs/OPERATIONS.md) for the workflow, backups and maintenance.
 
+## Reliability (M08.4)
+
+Failures stay conservative. A lost response, a killed gateway or a failed reconciliation is charged as UNKNOWN at its estimate, never as zero, and is never retried. Audit, metrics and storage failures never cause a retry, a fallback or an accounting reset. The ledger refuses a clock that steps behind its last committed time. Demo and tests: `env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/reliability_offline.py` and `tests/integration/test_reliability_m08.py`. Operational notes are in [OPERATIONS](docs/OPERATIONS.md#5-reliability-notes-m084).
+
 ## Scope and license
 
 The registry is startup-loaded. Hot reload and the exact cache are not implemented; RECORD and REPLAY are described above. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.

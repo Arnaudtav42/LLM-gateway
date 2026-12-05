@@ -231,3 +231,23 @@ Never delete a database, sidecar or lock directory to solve a capacity problem. 
 - **Protected store:** schema 2.
 
 The doctor reports each schema version. A newer schema is refused, never converted.
+
+## 5. Reliability notes (M08.4)
+
+- **Clock steps:**
+  - The quota ledger refuses any operation while the wall clock is behind its last committed time. This is clock-rollback protection.
+  - A host that *steps* its clock backward (macOS `timed` stepped 55.754 ms on 2026-12-05) causes HTTP 503 `quota_persistence` for at most the size of the step. No provider call is made before dispatch, and an affected reconciliation becomes UNKNOWN (conservative).
+  - Prefer clock slewing over stepping on gateway hosts (for example, chrony without `makestep` after startup).
+  - Never set the clock back to "fix" a refusal: wait until the wall clock passes the ledger time (the doctor reports `clock_behind_ledger`).
+- **After a crash:**
+  - A gateway killed mid-request leaves DISPATCHED work. The next admission, or `quotas.admin recover-orphans`, makes it UNKNOWN with its estimate charged and its slot kept.
+  - Release the slot only after confirming on the provider side that the request ended (section 2).
+  - Work killed before dispatch stays RESERVED until its lease expires (5 minutes by default), then EXPIRED without charge.
+- **Audit capacity:**
+  - Every activation and deactivation permanently stores one coverage marker in the audit database, and these count toward `ZEROCOST_AUDIT_MAX_EVENTS`.
+  - If markers and unexpired history fill the destination, delivery stops (`destination_full`) and new reservations meet `audit_backpressure`. Raise the capacity or archive the database; nothing is deleted automatically.
+- **Storage failure:**
+  - If the ledger's filesystem cannot be written (disk full, I/O error), the gateway refuses requests. Reconciliation of in-flight work cannot be guaranteed.
+  - After repair, restart, run the doctor, then recover orphans.
+  - This was not tested against real disk failures.
+- **Single host:** do not share a ledger between machines or over a network filesystem. Locks are local.

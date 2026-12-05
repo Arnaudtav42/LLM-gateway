@@ -21,6 +21,36 @@ def block_network(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
 
 
+@pytest.fixture(autouse=True)
+def host_clock_steps_isolated(monkeypatch):
+    """M08.4: keep the host's NTP clock steps out of tests that do not test clocks.
+
+    Root cause of the intermittent M08.2 failure (see M08_4_VALIDATION_REPORT): macOS
+    ``timed`` stepped the wall clock back 55.75 ms (``settimeofday``, adjust -0.0557 s)
+    between a test's ``reserve`` and ``dispatch``; the ledger correctly refused the
+    backward clock. Only the *default* ledger clock of in-process tests changes here: it
+    is the real UTC wall clock, never allowed below its own previous reading. Production
+    keeps ``utc_now``; tests that inject a clock (every clock-rollback test does) and
+    child processes are unaffected. The refusal itself is covered by
+    ``tests/integration/test_reliability_m08.py``.
+    """
+    import threading
+
+    from zerocost_gateway.quotas.repository import QuotaRepository
+
+    guard, last = threading.Lock(), []
+
+    def wall_clock():
+        now = datetime.now(timezone.utc)
+        with guard:
+            if last and now < last[0]:
+                now = last[0]
+            last[:] = [now]
+        return now
+
+    monkeypatch.setitem(QuotaRepository.__init__.__kwdefaults__, "clock", wall_clock)
+
+
 @pytest.fixture
 def verified_settings(tmp_path):
     now = datetime.now(timezone.utc)
