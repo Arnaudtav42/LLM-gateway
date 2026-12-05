@@ -1,4 +1,12 @@
-"""Transactional SQLite accounting. No request or credential payloads are persisted."""
+"""Transactional SQLite accounting. No request or credential payloads are persisted.
+
+M08.2: when the ledger's audit outbox is active (schema v5, ``quotas/outbox.py``), each
+mutating transaction below also appends sanitized audit events, in the same transaction.
+Enforcement, quantities, states, windows and pins are unchanged; the only behavioural
+additions are the admission check of ``reserve`` (refuses a new reservation when the
+outbox has no room for its events) and the bounded deferral of pruning in ``cleanup``
+(when the outbox has no free room). Neither runs while auditing is inactive.
+"""
 
 import fcntl
 import hashlib
@@ -12,11 +20,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from zerocost_gateway.domain.errors import (
+    AuditError,
     InvalidReservationError,
     LocalQuotaExhausted,
     QuotaConfigurationError,
     QuotaPersistenceError,
 )
+from zerocost_gateway.quotas import outbox
 from zerocost_gateway.quotas.windows import bounds
 
 SCHEMA = (
@@ -90,8 +100,22 @@ def utc_now():
 
 
 class QuotaRepository:
-    def __init__(self, path, *, clock=utc_now, timeout=3.0, read_only=False):
+    def __init__(
+        self,
+        path,
+        *,
+        clock=utc_now,
+        timeout=3.0,
+        read_only=False,
+        audit=None,
+        audit_capacity=outbox.DEFAULT_OUTBOX_CAPACITY,
+    ):
+        """``audit``: ``True`` activates the outbox (v4 to v5, once), ``False`` refuses a
+        ledger whose outbox is active (contradictory configuration), ``None`` (trusted
+        local tooling) follows the ledger. Capture is always decided by the ledger.
+        """
         self.path, self.clock, self.timeout, self.read_only = str(path), clock, timeout, read_only
+        self.audit_capacity = audit_capacity
         if read_only:
             if not Path(self.path).is_file():
                 raise QuotaPersistenceError()
@@ -104,8 +128,8 @@ class QuotaRepository:
                         raise QuotaPersistenceError()
                 conn.execute("BEGIN IMMEDIATE")
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version not in range(SCHEMA_VERSION + 1):
-                    raise QuotaPersistenceError()
+                if version not in range(outbox.AUDIT_SCHEMA_VERSION + 1):
+                    raise QuotaPersistenceError()  # unsupported (future) schema
                 # One transaction: additive DDL only; any failure rolls everything back.
                 for statement in SCHEMA:
                     conn.execute(statement)
@@ -120,8 +144,39 @@ class QuotaRepository:
                         "ALTER TABLE policy_revisions ADD COLUMN format INTEGER NOT NULL "
                         f"DEFAULT {PIN_FORMAT_LEGACY}"
                     )
-                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                # M08.2: v5 adds only the audit outbox tables and trigger, and only when
+                # auditing is activated. Same transaction: all or nothing.
+                audited = version == outbox.AUDIT_SCHEMA_VERSION
+                if audited and outbox.state(conn) is None:
+                    raise QuotaPersistenceError()  # a v5 ledger without its audit state
+                if audit is True:
+                    if not outbox.is_active(conn):
+                        outbox.activate(conn, self._time(conn, write=True))
+                    audited = True
+                elif audit is False and audited and outbox.is_active(conn):
+                    raise AuditError("active_on_ledger")
+                conn.execute(
+                    "PRAGMA user_version="
+                    f"{outbox.AUDIT_SCHEMA_VERSION if audited else SCHEMA_VERSION}"
+                )
                 conn.commit()
+        except (sqlite3.Error, OSError):
+            raise QuotaPersistenceError() from None
+
+    def deactivate_audit(self, *, accept_uncovered_unknown=False) -> bool:
+        """End audit coverage (explicit operator action; policy: ``outbox.deactivate``)."""
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not outbox.is_active(conn):
+                    return False
+                outbox.deactivate(
+                    conn,
+                    self._time(conn, write=True),
+                    accept_uncovered_unknown=accept_uncovered_unknown,
+                )
+                conn.commit()
+                return True
         except (sqlite3.Error, OSError):
             raise QuotaPersistenceError() from None
 
@@ -466,6 +521,10 @@ class QuotaRepository:
                         if 0 < seconds <= 86400:
                             retry = seconds
                     raise LocalQuotaExhausted(retry)
+                audited = outbox.is_active(conn)
+                if audited:
+                    # New work only, before any insert or dispatch (M08.2 backpressure).
+                    outbox.admit(conn, self.audit_capacity)
                 reservation_id = uuid.uuid4().hex
                 if binding is not None and (
                     request_id != binding.attempt_id
@@ -499,6 +558,17 @@ class QuotaRepository:
                         for limit in limits
                     ],
                 )
+                if audited:
+                    outbox.capture(
+                        conn,
+                        now,
+                        "reservation_created",
+                        "admitted",
+                        reservation_id=reservation_id,
+                        to_state="RESERVED",
+                        inflight=False,
+                        quantities=outbox.quantities(conn, reservation_id, limits),
+                    )
                 conn.commit()
                 return reservation_id
         except sqlite3.IntegrityError:
@@ -507,11 +577,31 @@ class QuotaRepository:
             raise QuotaPersistenceError() from None
 
     def _recover(self, conn, now):
-        conn.execute(
-            "UPDATE reservations SET state='EXPIRED',ended=? WHERE id IN "
-            "(SELECT id FROM reservations WHERE state='RESERVED' AND expires<=? LIMIT 256)",
-            (now.timestamp(), now.timestamp()),
-        )
+        audited = outbox.is_active(conn)
+        # The same bounded batch as before, selected first so each expiry can be audited.
+        expired = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM reservations WHERE state='RESERVED' AND expires<=? LIMIT 256",
+                (now.timestamp(),),
+            ).fetchall()
+        ]
+        for reservation_id in expired:
+            conn.execute(
+                "UPDATE reservations SET state='EXPIRED',ended=? WHERE id=? AND state='RESERVED'",
+                (now.timestamp(), reservation_id),
+            )
+            if audited:
+                outbox.capture(
+                    conn,
+                    now,
+                    "reservation_expired",
+                    "lease_expired",
+                    reservation_id=reservation_id,
+                    from_state="RESERVED",
+                    to_state="EXPIRED",
+                    inflight=False,
+                )
         # A POSIX lock is held from before dispatch until reconciliation completes.
         # A nonblocking lock acquired here proves no local worker holds that reservation.
         cursor = conn.execute("SELECT last_id FROM recovery_cursor WHERE id=1").fetchone()
@@ -533,13 +623,25 @@ class QuotaRepository:
         for row in rows:
             try:
                 with self.execution_lock(row[0]):
-                    conn.execute(
+                    changed = conn.execute(
                         "UPDATE reservations SET state='UNKNOWN',ended=?,inflight=1 "
                         "WHERE id=? AND state='DISPATCHED'",
                         (now.timestamp(), row[0]),
-                    )
+                    ).rowcount
             except BlockingIOError:
                 continue
+            if audited and changed == 1:
+                outbox.capture(
+                    conn,
+                    now,
+                    "reservation_unknown",
+                    "orphan_recovered",
+                    reservation_id=row[0],
+                    from_state="DISPATCHED",
+                    to_state="UNKNOWN",
+                    inflight=True,
+                    quantities=outbox.quantities(conn, row[0]),
+                )
 
     @contextmanager
     def execution_lock(self, reservation_id):
@@ -566,6 +668,10 @@ class QuotaRepository:
                 conn.execute("BEGIN IMMEDIATE")
                 now = self._time(conn, write=True)
                 self._definitions(conn, limits, now)
+                audited = outbox.is_active(conn)
+                if audited:
+                    # Pruning is operational: defer it rather than exceed the outbox.
+                    batch_size = min(batch_size, outbox.free(conn, self.audit_capacity))
                 candidates = conn.execute(
                     "SELECT id,state,inflight FROM reservations WHERE state IN "
                     "('COMMITTED','RELEASED','EXPIRED','UNKNOWN') AND ended<? "
@@ -585,6 +691,18 @@ class QuotaRepository:
                         continue
                     if row["state"] == "UNKNOWN" and row["inflight"] and entry_ids & concurrent_ids:
                         continue
+                    if audited:
+                        # The final state and amounts survive the operational deletion.
+                        outbox.capture(
+                            conn,
+                            now,
+                            "reservation_pruned",
+                            "retention_window_elapsed",
+                            reservation_id=row[0],
+                            from_state=row["state"],
+                            inflight=row["inflight"],
+                            quantities=outbox.quantities(conn, row[0]),
+                        )
                     conn.execute("DELETE FROM entries WHERE reservation_id=?", (row[0],))
                     conn.execute("DELETE FROM reservations WHERE id=?", (row[0],))
                     removed += 1
@@ -677,6 +795,17 @@ class QuotaRepository:
                 )
                 if result.rowcount != 1:
                     raise QuotaPersistenceError()
+                if outbox.is_active(conn):
+                    outbox.capture(
+                        conn,
+                        now,
+                        "reservation_dispatched",
+                        "dispatched",
+                        reservation_id=reservation_id,
+                        from_state="RESERVED",
+                        to_state="DISPATCHED",
+                        inflight=True,
+                    )
                 conn.commit()
         except (sqlite3.Error, OSError):
             raise QuotaPersistenceError() from None
@@ -691,11 +820,22 @@ class QuotaRepository:
                 ).fetchone()
                 if not row or row[0] not in {"RESERVED", "RELEASED", "EXPIRED"}:
                     raise QuotaPersistenceError()
-                conn.execute(
+                changed = conn.execute(
                     "UPDATE reservations SET state='RELEASED',ended=? "
                     "WHERE id=? AND state='RESERVED'",
                     (now.timestamp(), reservation_id),
-                )
+                ).rowcount
+                if changed == 1 and outbox.is_active(conn):
+                    outbox.capture(
+                        conn,
+                        now,
+                        "reservation_released",
+                        "released_before_dispatch",
+                        reservation_id=reservation_id,
+                        from_state="RESERVED",
+                        to_state="RELEASED",
+                        inflight=False,
+                    )
                 conn.commit()
         except (sqlite3.Error, OSError):
             raise QuotaPersistenceError() from None
@@ -789,6 +929,28 @@ class QuotaRepository:
                         "UPDATE reservations SET state='COMMITTED',ended=?,inflight=0 WHERE id=?",
                         (now.timestamp(), reservation_id),
                     )
+                if outbox.is_active(conn):
+                    committed = state == "COMMITTED"
+                    if committed:
+                        reason = (
+                            "usage_reconciled" if row[0] == "DISPATCHED" else "late_reconciliation"
+                        )
+                    else:
+                        reason = "outcome_uncertain" if unknown else "usage_missing"
+                    outbox.capture(
+                        conn,
+                        now,
+                        f"reservation_{state.lower()}",
+                        reason,
+                        reservation_id=reservation_id,
+                        from_state=row[0],
+                        to_state=state,
+                        inflight=bool(inflight) and not committed,
+                        quantities=outbox.quantities(conn, reservation_id, limits, basis=True),
+                        detail=outbox.usage_detail(usage) if committed else None,
+                    )
+                    if row[0] == "UNKNOWN" and not committed:
+                        outbox.bound_unclaimed(conn, self.audit_capacity)
                 if retry_after is not None and 0 < retry_after <= 86400:
                     for scope in {item.scope_id for item in limits}:
                         conn.execute(

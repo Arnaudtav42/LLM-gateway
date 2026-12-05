@@ -59,6 +59,8 @@ def validate_mode_configuration(settings) -> None:
         )
     if settings.cache_enabled or settings.cache_consent:
         _validate_cache_configuration(settings)
+    if settings.audit_enabled:
+        _validate_audit_configuration(settings)
     if mode == "record":
         if not settings.live_inference_enabled:
             raise ExecutionModeConfigurationError(
@@ -126,6 +128,28 @@ def _validate_cache_configuration(settings) -> None:
         raise ExecutionModeConfigurationError(
             "the exact cache requires the zero-cost policy; paid fallback is never allowed"
         )
+
+
+def _validate_audit_configuration(settings) -> None:
+    """M08.2: quota audit history observes the live quota ledger, LIVE and RECORD only."""
+    if settings.execution_mode not in {"live", "record"}:
+        raise ExecutionModeConfigurationError(
+            "ZEROCOST_AUDIT_ENABLED applies only to ZEROCOST_EXECUTION_MODE=live or record; "
+            "MOCK and REPLAY have no quota ledger to audit"
+        )
+    if not settings.audit_database:
+        raise ExecutionModeConfigurationError(
+            "quota audit history requires an explicit ZEROCOST_AUDIT_DATABASE path"
+        )
+    from zerocost_gateway.audit.config import validate_audit_settings
+    from zerocost_gateway.domain.errors import AuditError
+
+    try:
+        validate_audit_settings(settings)
+    except AuditError as exc:
+        raise ExecutionModeConfigurationError(
+            f"ZEROCOST_AUDIT_DATABASE is refused ({exc.reason})"
+        ) from None
 
 
 def require_live_dispatch(settings, alias=None) -> None:

@@ -333,3 +333,56 @@ class CacheIntegrityError(GatewayError):
         "A cached completion failed integrity verification.",
     )
     error_type = "server_error"
+
+
+# --- M08.2 durable quota audit history ---------------------------------------------------
+# Audit failures never trigger a provider retry, a fallback, a quota reset or fabricated
+# accounting. ``reason`` is a local diagnostic from a fixed allowlist.
+
+
+class AuditError(GatewayError):
+    status, code, message = 503, "audit_unavailable", "Audit history is unavailable."
+    error_type = "server_error"
+    REASONS = frozenset(
+        {
+            "unspecified",
+            "configuration",
+            "active_on_ledger",
+            "not_active",
+            "ledger_missing",
+            "ledger_unavailable",
+            "unsafe_path",
+            "unsafe_permissions",
+            "path_collision",
+            "platform",
+            "foreign_database",
+            "unsupported_schema",
+            "database_missing",
+            "destination_busy",
+            "destination_unavailable",
+            "destination_full",
+            "integrity_check",
+            "deactivation_pending_events",
+            "deactivation_open_reservations",
+            "deactivation_unknown_reservations",
+        }
+    )
+
+    def __init__(self, reason: str = "unspecified"):
+        self.reason = reason if reason in self.REASONS else "unspecified"
+        super().__init__(self.reason)
+
+
+class AuditBackpressureError(AuditError):
+    """New live work refused before reservation: the audit outbox has no room for it."""
+
+    code, message = (
+        "audit_backpressure",
+        "Audit history capacity is exhausted; the operator must deliver pending audit events.",
+    )
+
+
+class AuditIntegrityError(AuditError):
+    """A delivered event id already exists in the audit database with different content."""
+
+    status, code, message = 500, "audit_integrity", "Audit history failed integrity verification."

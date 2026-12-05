@@ -139,6 +139,21 @@ env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/metrics_offline.py
 
 See [ARCHITECTURE](docs/ARCHITECTURE.md#m081-observability-and-metrics) and [SECURITY](docs/SECURITY.md#m081-metrics-privacy-and-trust-boundary).
 
+## Quota audit history (M08.2)
+
+Opt-in, LIVE and RECORD only. With `ZEROCOST_AUDIT_ENABLED=true` and an owner-only `ZEROCOST_AUDIT_DATABASE`, every quota ledger transition is written to an outbox in the same transaction. It is then delivered at least once, without duplicates, to a separate audit database, where UNKNOWN reservations remain after the ledger prunes them. The history holds sanitized events only (states, reasons, amounts, provider token counts), never prompts, keys or identifiers of targets or accounts. It never affects enforcement: if the outbox fills, only new reservations are refused (`audit_backpressure`), and accepted requests always reconcile. Enabling it migrates the ledger to schema v5 (additive, never downgraded; older gateway versions refuse v5, so back up the ledger first if you may roll back). Retention is 30 days by default and is applied by an explicit cleanup. `deactivate --confirm END_AUDIT_COVERAGE` is refused while events are pending or work is open.
+
+```sh
+python -m zerocost_gateway.audit.admin status
+python -m zerocost_gateway.audit.admin drain
+python -m zerocost_gateway.audit.admin history --limit 20
+python -m zerocost_gateway.audit.admin export > audit.jsonl
+python -m zerocost_gateway.audit.admin cleanup --confirm
+env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/audit_offline.py   # offline demo
+```
+
+See [ARCHITECTURE](docs/ARCHITECTURE.md#m082-durable-quota-audit-history) and [SECURITY](docs/SECURITY.md#m082-quota-audit-history-privacy-integrity-and-failure-model).
+
 ## Scope and license
 
 The registry is startup-loaded. Hot reload and the exact cache are not implemented; RECORD and REPLAY are described above. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.

@@ -81,3 +81,11 @@ class Settings(BaseSettings):
     # every other mode and without protected storage. Never granted by a request.
     cache_enabled: bool = False
     cache_consent: bool = False
+    # M08.2 durable quota audit history: disabled by default; LIVE and RECORD only. When
+    # disabled nothing is created or required and the quota ledger stays at schema v4.
+    audit_enabled: bool = False
+    audit_database: str | None = None
+    audit_retention_days: int = Field(default=30, ge=1, le=3650)
+    audit_outbox_max_events: int = Field(default=10000, ge=100, le=1_000_000)
+    audit_max_events: int = Field(default=1_000_000, ge=1000, le=100_000_000)
+    audit_drain_interval_seconds: int = Field(default=30, ge=1, le=3600)

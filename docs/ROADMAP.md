@@ -112,9 +112,14 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 
 ## M08 - Observability & Reliability
 
-- **Status:** IN_PROGRESS (baseline: the consolidated M07 commit on `main`; branch `m08-observability`).
+- **Status:** IN_PROGRESS (baseline: the consolidated M07 commit on `main`; branch `m08-observability`, where M08.1 is committed as `34fa176`).
 - **M08.1 (Observability & Metrics): VALIDATED (2026-12-05; offline only, owner-reported).** A bounded, process-local, observational metrics collector, authenticated `GET /metrics` in the Prometheus text format, and request, stream and upstream-attempt lifecycle timing. No new dependency or external telemetry; quota schema v4 unchanged. See [M08_1_VALIDATION_REPORT](milestones/M08_1_VALIDATION_REPORT.md).
-- **Sub-milestones (owner decision, 2026-12-05):** M08.1 Observability & Metrics (VALIDATED); M08.2 Persistent Audit History; M08.3 Operator Diagnostics; M08.4 Reliability & Fault Injection. Each needs explicit owner authorization. M08.2 must preserve sanitized quota history, including `UNKNOWN` reservations, beyond the operational quota retention window.
+- **M08.2 (Durable Quota Audit History): VALIDATED (2026-12-05; offline integration and trusted-host scope, owner-reported; committed on `m08-observability` as `feat(m08.2): add durable transactional quota audit history`).** An opt-in transactional outbox in the quota ledger (additive schema v5, created only on activation), bounded at-least-once idempotent delivery to an independent audit database, claim-based backpressure that never blocks mandatory reconciliation, 30-day explicit retention, coverage boundaries and a local audit CLI. UNKNOWN history survives operational pruning. See [M08_2_VALIDATION_REPORT](milestones/M08_2_VALIDATION_REPORT.md).
+- **Sub-milestones (owner decision, 2026-12-05):** M08.1 Observability & Metrics (VALIDATED); M08.2 Persistent Audit History (VALIDATED); M08.3 Operator Diagnostics & Safe Maintenance (authorized 2026-12-05); M08.4 Reliability & Fault Injection. Each needs explicit owner authorization. M08.2 must preserve sanitized quota history, including `UNKNOWN` reservations, beyond the operational quota retention window.
+- **M08.4 review items retained at the M08.2 validation (2026-12-05; not implemented):**
+  1. the intermittent `tests/integration/test_virtual_client_compat.py::test_physical_agent_keeps_exact_alias_validation` failure (the ledger's backward-clock refusal under the real wall clock): find the root cause without weakening clock-rollback protection;
+  2. verify that the permanently retained audit coverage markers count toward the destination capacity (`ZEROCOST_AUDIT_MAX_EVENTS`);
+  3. verify the failure boundaries of audit activation and deactivation, and crash recovery across components (ledger, outbox, audit database).
 - **Objective:** Make service behavior observable and robust.
 - **Scope:** Sanitized structured logs, metrics, timeouts and reliability. Backlog (owner decision, 2026-12-04): a separate, privacy-conscious audit history of reservations and a configurable retention policy for the operational quota database, which today prunes finalized rows after the longest window.
 - **Dependencies:** M07

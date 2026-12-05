@@ -128,6 +128,8 @@ print("Concurrent marker cleared; unknown request/token accounting remains.")
 PY
 ```
 
+When M08.2 audit coverage is active on this ledger, step 4 records `orphan_recovered` events and step 5 records a `concurrent_marker_cleared` event (a v5 trigger) in the same transaction; deliver them with `python -m zerocost_gateway.audit.admin drain`.
+
 6. Reinspect accounting before restarting the gateway. Request and token amounts remain UNKNOWN and conservatively counted until their relevant windows expire or reliable reconciliation occurs. This is not a public reset, an automatic reset, or evidence that no tokens were consumed. Do not delete reservations or edit amounts.
 
 ## Security requirement-to-test traceability

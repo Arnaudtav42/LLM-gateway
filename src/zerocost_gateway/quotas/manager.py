@@ -110,7 +110,18 @@ def manager_for(settings, registry, *, read_only=False):
             raise QuotaConfigurationError("policy_file_invalid") from None
     if not limits:
         raise QuotaConfigurationError("no_limits")
-    repository = QuotaRepository(settings.quota_database, read_only=read_only)
+    if read_only:
+        repository = QuotaRepository(settings.quota_database, read_only=True)
+    else:
+        # M08.2: the gateway states its audit configuration explicitly; the ledger refuses
+        # a disabled configuration while its outbox is active.
+        from zerocost_gateway.audit.config import audit_active
+
+        repository = QuotaRepository(
+            settings.quota_database,
+            audit=audit_active(settings),
+            audit_capacity=settings.audit_outbox_max_events,
+        )
     if not read_only:
         repository.recover()
         repository.cleanup(limits)

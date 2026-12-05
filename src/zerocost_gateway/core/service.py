@@ -27,6 +27,7 @@ from zerocost_gateway.domain.contracts import (
     is_reserved_mock_alias,
 )
 from zerocost_gateway.domain.errors import (
+    AuditBackpressureError,
     CacheIntegrityError,
     CacheUnavailableError,
     GatewayError,
@@ -124,6 +125,10 @@ class CompletionService:
         self.registry = registry
         # M08.1: process-local, observational metrics; never read by any decision.
         self.metrics = Metrics(settings.execution_mode)
+        # M08.2: durable quota audit delivery (LIVE/RECORD opt-in); observational only.
+        from zerocost_gateway.audit.config import AuditDelivery, audit_active
+
+        self.audit = AuditDelivery(settings, self.metrics) if audit_active(settings) else None
         self.provider_factory = provider_factory
         self._clock = monotonic
         self.stream_transport = stream_transport
@@ -1094,6 +1099,10 @@ class CompletionService:
         logical_id = attempt.parent_request_id if attempt is not None else request_id
         binding = binding_for(self.settings, self.registry, target, scopes, logical_id, attempt_id)
         request_digest = request_fingerprint(request)
+        if self.audit is not None:
+            # M08.2: deliver pending audit events at a safe boundary (no quota transaction
+            # and no provider call of this request in progress); throttled, never raises.
+            await asyncio.to_thread(self.audit.drain_if_due)
         reservation, limits = await self._quota(
             "reserve", manager.reserve, scopes, verified, request, attempt_id, binding=binding
         )
@@ -1139,6 +1148,9 @@ class CompletionService:
             if kind in {"reserve", "cooldown"}:
                 reason = "cooldown" if kind == "cooldown" else "quota_exhausted"
                 self.metrics.inc("zerocost_quota_refusals_total", reason=reason)
+            raise
+        except AuditBackpressureError:
+            self.metrics.inc("zerocost_audit_backpressure_refusals_total")
             raise
         self.metrics.quota_event(kind, result)
         return result
@@ -1481,6 +1493,15 @@ class CompletionService:
 
 
 def build_service(settings: Settings) -> CompletionService:
+    service = _build_service(settings)
+    if service.audit is not None:
+        # M08.2: open (or create) the audit database now, so an unsafe path, a foreign
+        # database or an unsupported schema fails at startup; then deliver pending events.
+        service.audit.startup()
+    return service
+
+
+def _build_service(settings: Settings) -> CompletionService:
     validate_mode_configuration(settings)
     # M07.2: fail closed on an enabled but misconfigured protected store. Nothing is
     # created and nothing is wired into requests; disabled storage is a no-op.

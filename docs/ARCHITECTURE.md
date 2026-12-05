@@ -540,7 +540,7 @@ Implementation: `observability/metrics.py` (collector, inventory, Prometheus ren
 
 ### Semantics
 
-- **Observational only.** No code reads a metric to authorize, route, reserve, retry, fall back or dispatch. Metrics are not the quota ledger and not billing evidence: the ledger (schema v4, unchanged) remains the only accounting record.
+- **Observational only.** No code reads a metric to authorize, route, reserve, retry, fall back or dispatch. Metrics are not the quota ledger and not billing evidence: the ledger remains the only accounting record (M08.1 left schema v4 unchanged; M08.2 adds an opt-in, additive v5 outbox).
 - **Process-local.** One collector per `CompletionService`, created at startup. Counters start at zero when the process starts (`zerocost_process_start_time_seconds` shows when). Each worker process has its own collector. There is no durable or distributed aggregation; persistent history is M08.2.
 - **Bounded.** Every metric and label is declared in `INVENTORY`, and each label has a closed set of allowed values. Any other value is recorded as `other`. Error codes are restricted to the codes of `GatewayError` subclasses defined in the code, plus `request_too_large`, `invalid_request` and `internal_error`. Histograms keep fixed buckets (0.005 s to 120 s, plus `+Inf`), a sum and a count, never samples. Memory is bounded by the declarations, whatever the input.
 - **Isolated.** A failure inside the collector increments `zerocost_metrics_errors_total` and never reaches the caller. Only `Exception` is caught, so cancellation is never swallowed. Every public observation method is guarded as a whole, so an observation placed before mandatory quota reconciliation cannot prevent it, and counting a failure never re-enters the guarded path. The in-flight gauge is a plain integer under the lock, so it cannot drift. One lock makes updates thread-safe, since quota and storage calls run in worker threads. Rendering copies one consistent snapshot.
@@ -602,3 +602,124 @@ Implementation: `observability/metrics.py` (collector, inventory, Prometheus ren
 - **Exact-cache miss:** follows ordinary live accounting.
 
 No mode boundary changed: metrics add no provider, credential, quota or storage access.
+
+## M08.2 durable quota audit history
+
+Implementation: the transactional outbox inside the quota ledger (`quotas/outbox.py`, called from `quotas/repository.py`), an independent audit database (`audit/store.py`), bounded delivery (`audit/delivery.py`), gateway wiring (`audit/config.py`, `core/service.py`) and the operator CLI (`audit/admin.py`). Disabled by default. Audit history is observational and historical: nothing reads it to calculate quota, authorize, route, reserve or dispatch. The quota ledger remains the only source of truth for enforcement and accounting.
+
+### Quota ledger lifecycle (schema v4, inspected for M08.2)
+
+Tables: `reservations` (id, request_id, state, created, expires, ended, inflight, logical_request_id, target_id, target_fingerprint), `entries` (reservation_id, limit_id, scope_id, reserved, consumed), the pins `definitions`, `policy_revisions` (signature, format), `scope_revisions`, `target_revisions`, `evidence_revisions`, plus `cooldowns`, `target_cooldowns`, `recovery_cursor` and `metadata` (last committed time; clock regression is refused). States: RESERVED, DISPATCHED, COMMITTED, UNKNOWN, RELEASED, EXPIRED; `inflight` marks a held concurrent slot. Every mutation below is one SQLite `BEGIN IMMEDIATE` transaction; none is held open across a provider call or another database.
+
+| Operation (transaction) | Transition | Effect |
+| --- | --- | --- |
+| `reserve` (runs `_recover` first) | none → RESERVED | **accounting:** reserved (estimated) amounts held against every limit |
+| `_recover` (in `reserve`, `recover()` at startup and the M05 manual command) | RESERVED → EXPIRED (lease passed, at most 256) | **accounting:** releases the hold |
+| `_recover` | DISPATCHED → UNKNOWN, `inflight=1` (no live worker holds the POSIX lock) | **accounting:** amounts stay charged; the slot stays held |
+| `dispatch` | RESERVED → DISPATCHED, `inflight=1` | operational (amounts unchanged) |
+| `release` | RESERVED → RELEASED (a no-op on RELEASED or EXPIRED) | **accounting:** releases the hold |
+| `finish` (usage known) | DISPATCHED or UNKNOWN → COMMITTED, `inflight=0`, `consumed` set | **accounting:** confirmed (actual basis) or reserved (other bases) amounts; optional cooldowns |
+| `finish` (ambiguous or usage missing) | DISPATCHED → UNKNOWN | **accounting:** reserved amounts stay charged; slot held if the call may still run |
+| M05 manual marker clear (raw SQL, all processes stopped) | UNKNOWN `inflight` 1 → 0 | **accounting:** frees the concurrent slot only |
+| `cleanup` (startup and before each reservation) | COMMITTED, RELEASED, EXPIRED, UNKNOWN → deleted, once ended before the longest window (UNKNOWN with a held concurrent slot is kept) | **deletes history** |
+| `_definitions` (pins, evidence renewal) | none | configuration, not reservation history (not audited) |
+
+### Transactional outbox (schema v5)
+
+Migration v4 → v5 is additive and happens only when auditing is activated (`QuotaRepository(audit=True)`), in the existing initialization transaction, under the existing cross-process initialization lock: it adds `audit_state` (ledger id, active flag, coverage epoch, last delivery status), `audit_outbox` (pending events) and one trigger. All existing rows, amounts, pins, fingerprints, evidence and cooldowns are untouched (tested); a failure rolls everything back and leaves v4; repeated or concurrent activation is a no-op; versions above 5 are refused. A ledger that never enables auditing stays at v4 and remains readable by M08.1. A v5 ledger is refused by M08.1 code (fail closed); there is no automatic downgrade.
+
+**Capture is decided by the ledger, not by the process configuration:** while `audit_state.active = 1`, every transaction above appends its event to `audit_outbox` in the same transaction, including `recover()` run by the M05 manual procedure. The manual concurrent-marker clear is raw SQL, so a v5 trigger captures exactly that change (UNKNOWN stays UNKNOWN, `inflight` 1 → 0, `ended` unchanged), in the same transaction. A rolled-back ledger transaction leaves no event; a committed one always has its event.
+
+**Configuration:** `ZEROCOST_AUDIT_ENABLED=true` with LIVE or RECORD activates coverage at startup; MOCK and REPLAY refuse it (they have no quota ledger and never open one). A disabled gateway refuses to start on a ledger whose auditing is active (`audit_unavailable`, reason `active_on_ledger`): coverage ends only through the explicit `deactivate` command, which records `coverage_ended`.
+
+**Deactivation policy** (refuse rather than end coverage silently incomplete; one `BEGIN IMMEDIATE` transaction; nothing deleted, no quota row changed):
+
+| Condition at deactivation | Result |
+| --- | --- |
+| Pending outbox events (including while the audit database is unavailable or full, or the outbox is at capacity) | refused, `deactivation_pending_events`: drain first, so the ended period is complete in the audit database |
+| RESERVED or DISPATCHED reservations | refused, `deactivation_open_reservations`: stop the gateway; let work finish, or recover it (M05) |
+| UNKNOWN reservations | refused, `deactivation_unknown_reservations`, unless `--accept-uncovered-unknown`: their later transitions (late reconciliation, manual marker clear, pruning) will not be recorded, and `coverage_ended` states `coverage_complete: false` with the uncovered counts |
+| None of the above | `coverage_ended` with `coverage_complete: true`; the CLI then delivers it immediately |
+
+After deactivation, every reservation can still be reconciled (it is simply not recorded), the ledger stays at schema v5, and a disabled gateway opens it normally. Reactivation starts a new epoch whose `coverage_started` states `follows_uncovered_gap: true`.
+
+**Compatibility, rollback and backup:** v5 is never downgraded. M08.1 and older code refuse a v5 ledger at startup, even after deactivation (checked by running the M08.1 commit against a synthetic deactivated v5 ledger: refused, unchanged). Rolling back to an older gateway therefore needs a backup of the ledger taken before activation (with every gateway process stopped), and restoring it loses every quota transition made since, which can under-count usage inside current windows: do not roll back while windows that include post-backup work are still open, or accept the conservative choice of keeping the v5 ledger with auditing deactivated. Audit history is never needed to restore quota state.
+
+### Event contract (version 1)
+
+| Field | Meaning |
+| --- | --- |
+| `event_id` | random 128-bit hex, generated at capture; encodes nothing about the request |
+| `version`, `epoch` | event contract version; coverage epoch (incremented at each activation) |
+| `occurred` | ledger transaction time (UTC; injected clock in tests). Manual marker clears use SQLite's wall clock |
+| `kind`, `reason` | enumerated (below) |
+| `reservation_id` | the ledger's random reservation id (correlation); never exposed in metrics or completion responses |
+| `from_state`, `to_state`, `inflight` | the transition and the resulting concurrent marker |
+| `quantities` | per limit, from the ledger rows: `limit`, `reserved` (estimate held), `consumed` (charged at COMMITTED, else null), and `metric` / `basis` where the limits are known |
+| `detail` | `provider_usage` (provider-reported tokens: the only confirmed usage) on COMMITTED; on `coverage_started` a labelled current-state snapshot (`snapshot_not_history`, counts by state) and `follows_uncovered_gap`; on `coverage_ended` `coverage_complete` and the uncovered UNKNOWN and concurrent-marker counts |
+
+| Kind | Reasons |
+| --- | --- |
+| `coverage_started`, `coverage_ended` | `audit_activated`, `audit_deactivated` |
+| `reservation_created` | `admitted` |
+| `reservation_dispatched` | `dispatched` |
+| `reservation_released`, `reservation_expired` | `released_before_dispatch`, `lease_expired` |
+| `reservation_committed` | `usage_reconciled` (from DISPATCHED), `late_reconciliation` (from UNKNOWN) |
+| `reservation_unknown` | `outcome_uncertain`, `usage_missing`, `orphan_recovered` |
+| `concurrent_marker_cleared` | `manual_marker_clear` |
+| `reservation_pruned` | `retention_window_elapsed` (final state and amounts survive the deletion) |
+
+UNKNOWN quantities are conservatively charged reservations, never confirmed usage. Aggregations count each reservation once by its latest event (`status` reports `reservations_by_latest_state`). Not persisted: prompts, completions, tool content, bodies, keys, bearers, credentials, storage keys, Gemini signatures, request or principal fingerprints, logical request and attempt ids, target, account, credential, model and alias identifiers, exception text, provider bodies, environment, configuration documents and paths. Limit ids (operator configuration names) remain visible.
+
+### Delivery, deduplication and failures
+
+`audit/delivery.py` drains in bounded batches (500 events, at most 100,000 per call): read pending events (short read transaction) → insert and commit in the audit database → only then delete exactly the persisted events from the outbox. Delivery is at-least-once with idempotent insertion on `event_id`, not distributed exactly-once. A crash before the destination commit leaves everything pending; a crash after it re-delivers identical duplicates, which are ignored and then acknowledged (no duplicate rows, tested). The same `event_id` with different content is an integrity failure: the batch rolls back, nothing is overwritten or acknowledged. Failures (`destination_busy`, `destination_unavailable`, `destination_full`, `integrity_conflict`, `ledger_unavailable`) are recorded in `audit_state` (best effort) and counted in metrics; one attempt per drain, no retry loop, no provider call, no quota change.
+
+The gateway drains at startup (the audit database is opened or created then; unsafe paths, foreign databases and unsupported schemas stop startup) and opportunistically just before a new reservation, at most once per `ZEROCOST_AUDIT_DRAIN_INTERVAL_SECONDS` (default 30), in a worker thread, with no quota transaction or provider call of that request in progress. There is no background worker. Drain failures never fail, retry or re-route a request.
+
+**Identity limits:** `ledger_id` is random per ledger. A restored ledger backup re-delivers its old pending events as harmless duplicates, but audit history may then describe reservations the restored ledger no longer has. Two copies of one ledger used concurrently share a `ledger_id` and interleave in one history. There is no cryptographic tamper evidence: anyone who can write the files can alter history.
+
+### Capacity, backpressure and mandatory reconciliation
+
+`ZEROCOST_AUDIT_OUTBOX_MAX_EVENTS` (default 10,000; 100–1,000,000) bounds pending events. Each unfinished reservation still owes a bounded number of mandatory events (its claim: RESERVED 4, DISPATCHED 3, UNKNOWN 2 or 1). `reserve` admits new work only while `pending + claims + 5 <= capacity` and otherwise raises `audit_backpressure` (503) before any insert or dispatch. Virtual routing does not fall back on it, and it is never retried. Mandatory transitions (dispatch, release, expiry, reconciliation, orphan recovery, the manual marker clear) are never refused, because their events were claimed at admission. So already accepted work always reconciles, even with the destination down, and the outbox stays within the capacity. Operational pruning is deferred when there is no free room (old rows are already outside every window). Coverage events are explicit operator actions and may exceed the capacity by one event each.
+
+Claims cover every terminal path (tested as an invariant: `pending + claims` never grows except by at most 5 at admission):
+
+| Path from admission | Events after `reservation_created` | Claim |
+| --- | --- | --- |
+| released before dispatch, or lease expiry (in `reserve` or startup `recover`) | 1 | 4 |
+| dispatch → COMMITTED (normal completion) | 2 | 4 |
+| dispatch → UNKNOWN (timeout, cancellation, missing usage, or orphan found by `recover`) → manual marker clear → late COMMITTED | 4 | 4 |
+
+Repeated idempotent calls (a second `release`, `finish` or `recover`, a second marker clear) record nothing. The only transition not claimed is a repeated `finish` with usage still missing on an UNKNOWN reservation (UNKNOWN → UNKNOWN); it reconciles nothing, so it is refused (rolled back, ledger unchanged) when it does not fit. Lowering the capacity while reservations are outstanding only refuses new admissions and defers pruning; claimed events of accepted work are still recorded, so the outbox may stay above the new capacity until delivery.
+
+### Audit database, retention and coverage
+
+Its own SQLite file (`application_id` "ZCAU", `user_version` 1, STRICT tables, WAL, bounded lock waits), with the protected-storage filesystem rules: absolute canonical `*.sqlite3` path, no symlink, owner-only directory (0700) and files (0600), checked and never repaired. Foreign databases (a quota ledger, protected storage, anything else) and newer schemas are refused; nothing is ever reset.
+
+- **Capacity:** `ZEROCOST_AUDIT_MAX_EVENTS` (default 1,000,000; 1,000–100,000,000) bounds rows; a full destination stops delivery (`destination_full`, nothing acknowledged, events stay pending, then backpressure once the outbox fills), and unexpired history is never deleted to make room.
+- **Logical versus physical capacity:** both limits count events, not bytes. Disk use is the SQLite pages plus the WAL and freelist of each file. If the disk or filesystem fails, the audit database refuses writes (delivery fails, events stay pending). If the *quota ledger* itself cannot write, nothing is guaranteed: reservations, reconciliation and capture all fail closed together (`quota_unavailable`), as before M08.2.
+- **Retention:** `ZEROCOST_AUDIT_RETENTION_DAYS` (default 30; 1–3650). An event expires at `max(occurred, delivered) + retention` and is removed only by the explicit `cleanup` command (schedule it if needed). Coverage boundary events are never removed, and the latest removed `occurred` time is recorded (`history_removed_through`). An event delivered after its own retention period is flagged `late` and kept one full period. Pending outbox events are never removed by any cleanup.
+- **Size:** each event is small (bounded by the number of limits of one reservation). `status` reports logical bytes and physical file bytes; the physical file (pages, WAL, freelist) is larger and does not shrink without a manual `VACUUM`.
+- **Coverage:** `status` (`coverage`) and the first line of `export` list the recorded periods (ledger, epoch, start, end, whether the end was complete, whether it follows a gap) and the retention boundary; before the first period and between periods nothing was recorded. History starts at activation. Earlier transitions are not invented: `coverage_started` carries only a labelled snapshot of counts by state. A reservation created before activation and pruned under coverage gets an observed `reservation_pruned` event. Rows deleted before activation cannot be recovered.
+
+### Operator CLI
+
+`python -m zerocost_gateway.audit.admin` with the trusted environment (`ZEROCOST_QUOTA_DATABASE`, `ZEROCOST_AUDIT_DATABASE`, retention and capacity settings). It never creates a database and never loads provider or credential code.
+
+- **Read-only (SQLite `mode=ro`):**
+  - `status`: coverage, pending and claimed events, oldest pending age, last success and sanitized last failure, audit database aggregates;
+  - `history` (newest first, at most 500, filters by reservation, kind and time);
+  - `export` (JSON Lines: a first `{"record": "coverage"}` line, then at most 1,000,000 events, oldest first).
+- **Mutating:**
+  - `drain` (bounded by `--max-events`);
+  - `cleanup` (dry run unless `--confirm`; expired events only);
+  - `deactivate --confirm END_AUDIT_COVERAGE [--accept-uncovered-unknown]` (policy above; delivers `coverage_ended` immediately).
+
+Read-only commands never create or migrate a database, never run quota recovery, cleanup or evidence renewal (no `QuotaRepository` is constructed), never change a reservation and never call a provider (tested on a v4 ledger with an expired lease and an orphaned dispatch: bytes and states unchanged).
+
+Timestamps are UTC ISO 8601. Full diagnostics are M08.3.
+
+### Metrics
+
+`zerocost_audit_events_delivered_total`, `zerocost_audit_delivery_failures_total{reason}`, `zerocost_audit_outbox_pending` (pending events observed after this process's last drain) and `zerocost_audit_backpressure_refusals_total`. These are process-local and observational, with no reservation ids, contents or paths. A metric is not audit history.

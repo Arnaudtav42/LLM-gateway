@@ -604,6 +604,88 @@ def exact_cache():
     )
 
 
+def audit():
+    """M08.2: one audited LIVE reservation, then the audit CLI drains and exports it.
+
+    On tmpfs with its own quota database. Synthetic bearer, registry and fake provider
+    only; the CLI runs as a child process configured through its environment.
+    """
+    import subprocess
+
+    from pydantic import SecretStr
+
+    from zerocost_gateway.core.service import CompletionService
+    from zerocost_gateway.domain.contracts import CompletionRequest
+    from zerocost_gateway.providers.fake import FakeProvider
+    from zerocost_gateway.settings import Settings
+
+    marker, prompt = "SYNTHETIC-DOCKER-AUDIT-TEXT", "SYNTHETIC-DOCKER-AUDIT-PROMPT"
+    settings = Settings(
+        _env_file=None,
+        execution_mode="live",
+        live_inference_enabled=True,
+        gateway_api_key=SecretStr("synthetic-audit-key"),
+        quota_database="/tmp/zcgw-audit-quotas.sqlite3",
+        audit_enabled=True,
+        audit_database="/tmp/zcgw-audit/audit.sqlite3",
+    )
+    fake = FakeProvider(marker)
+    instance = CompletionService(
+        settings,
+        None,
+        lambda _: "synthetic-provider-credential",
+        synthetic_registry(),
+        lambda target, model: fake,
+    )
+    instance.audit.startup()
+    request = CompletionRequest(
+        model=ALIAS, messages=[{"role": "user", "content": prompt}], max_tokens=4
+    )
+    asyncio.run(instance.complete(request))
+    with sqlite3.connect(settings.quota_database) as db:
+        if db.execute("PRAGMA user_version").fetchone()[0] != 5:
+            fail("the audited quota ledger is not at schema v5")
+        if [s for (s,) in db.execute("SELECT state FROM reservations")] != ["COMMITTED"]:
+            fail("the audited request was not COMMITTED")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "ZEROCOST_QUOTA_DATABASE": settings.quota_database,
+        "ZEROCOST_AUDIT_DATABASE": settings.audit_database,
+    }
+
+    def admin(*argv):
+        result = subprocess.run(
+            [sys.executable, "-m", "zerocost_gateway.audit.admin", *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if result.returncode != 0 or marker in result.stdout or prompt in result.stdout:
+            fail("audit admin " + argv[0])
+        return result.stdout
+
+    before = json.loads(admin("status"))["ledger_outbox"]
+    if not before["active"] or before["pending_events"] < 3:
+        fail("the audit outbox did not capture the reservation")
+    drained = json.loads(admin("drain"))
+    if drained["failure"] is not None or drained["pending_events"] != 0:
+        fail("the audit outbox was not delivered")
+    header, *events = [json.loads(line) for line in admin("export").splitlines()]
+    if header.get("record") != "coverage" or len(header.get("periods", ())) != 1:
+        fail("the exported audit history does not state its coverage")
+    kinds = [event["kind"] for event in events]
+    if kinds[-3:] != ["reservation_created", "reservation_dispatched", "reservation_committed"]:
+        fail("the exported audit history is incomplete")
+    if json.loads(admin("drain"))["delivered"] != 0:
+        fail("a repeated drain delivered events again")
+    print(
+        f"audit: ledger v5, {len(events)} sanitized events delivered once to a separate "
+        "audit database and exported by the CLI; no prompt or completion text"
+    )
+
+
 def complete(instance):
     from zerocost_gateway.domain.contracts import CompletionRequest
 
@@ -705,6 +787,8 @@ if __name__ == "__main__":
         record_replay()
     elif command == "exact_cache":
         exact_cache()
+    elif command == "audit":
+        audit()
     elif command == "reserve":
         reserve()
     elif command == "verify" and len(sys.argv) == 3:
@@ -712,6 +796,6 @@ if __name__ == "__main__":
     else:
         fail(
             "usage: runtime <key> | mock <key> | metrics <key> | storage | record_replay"
-            " | exact_cache"
+            " | exact_cache | audit"
             " | reserve | verify <id>"
         )

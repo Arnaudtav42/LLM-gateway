@@ -93,6 +93,15 @@ RECORDING_OUTCOMES = (
     "refused_disabled",
 )
 MOCK_OUTCOMES = ("success", "scenario_error")
+AUDIT_FAILURES = (
+    "destination_busy",
+    "destination_unavailable",
+    "destination_full",
+    "integrity_conflict",
+    "ledger_unavailable",
+    "not_active",
+    "unspecified",
+)
 
 
 def _error_codes():
@@ -214,6 +223,26 @@ INVENTORY = {
         "counter",
         "MOCK synthetic completions; synthetic errors are never provider failures.",
         {"outcome": MOCK_OUTCOMES},
+    ),
+    "zerocost_audit_events_delivered_total": (
+        "counter",
+        "Quota audit events delivered to the audit database by this process (M08.2).",
+        {},
+    ),
+    "zerocost_audit_delivery_failures_total": (
+        "counter",
+        "Failed audit drains by this process, by sanitized reason; events stay pending.",
+        {"reason": AUDIT_FAILURES},
+    ),
+    "zerocost_audit_outbox_pending": (
+        "gauge",
+        "Pending ledger audit events observed after this process's last drain.",
+        {},
+    ),
+    "zerocost_audit_backpressure_refusals_total": (
+        "counter",
+        "New reservations refused because the audit outbox had no room (before dispatch).",
+        {},
     ),
     "zerocost_metrics_errors_total": (
         "counter",
@@ -378,6 +407,19 @@ class Metrics:
                 self.inc(
                     "zerocost_provider_confirmed_tokens_total", value, provider=family, kind=kind
                 )
+
+    def audit_drained(self, result):
+        self._guard(self._audit_drained, result)
+
+    def _audit_drained(self, result):
+        if result["delivered"]:
+            self.inc("zerocost_audit_events_delivered_total", result["delivered"])
+        if result["failure"] is not None:
+            self.inc("zerocost_audit_delivery_failures_total", reason=result["failure"])
+        pending = result.get("pending_events")
+        if isinstance(pending, int):
+            with self._lock:
+                self._values["zerocost_audit_outbox_pending"][()] = pending
 
     # --- rendering -------------------------------------------------------------------
 

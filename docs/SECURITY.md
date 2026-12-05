@@ -171,3 +171,27 @@ Design: [ARCHITECTURE](ARCHITECTURE.md#m081-observability-and-metrics).
 - **Process-local:** counters reset on restart and are per worker. They are not evidence of usage or cost.
 - **Aggregates leak something:** aggregate timing and counts can reveal activity patterns to a key holder.
 - **Existing logs (reviewed):** the per-request log line carries a request id, a configured alias, `groq` or null, a duration and a sanitized outcome code. The diagnostics lines carry sanitized reason codes, configuration identifiers and local reservation ids. No change was needed for M08.1. Request ids remain in local logs only and never become metric labels.
+
+## M08.2 quota audit history: privacy, integrity and failure model
+
+Design: [ARCHITECTURE](ARCHITECTURE.md#m082-durable-quota-audit-history).
+
+| Threat | Control |
+| --- | --- |
+| Sensitive data in audit history | Events are built only from ledger states, enumerated reasons, random reservation ids, limit ids and integer amounts, plus provider-reported token counts. Never stored: prompts, completions, tool content, bodies, gateway bearers, provider credentials, storage keys, Gemini signatures, request or principal fingerprints, exception text, provider bodies, environment, configuration documents, target, account, credential, model or alias identifiers, paths. Tests scan the outbox, the audit database files and exports for canaries. |
+| Audit affecting enforcement | Nothing reads audit history to calculate quota or authorize. The only effect on the request path is the admission check, which can only refuse a **new** reservation before dispatch (`audit_backpressure`); it never triggers a retry, a fallback, a quota reset or fabricated accounting. |
+| Lost or silently dropped events | Events commit atomically with their ledger transaction; acknowledgment happens only after the audit database commits; no cleanup removes pending events; unexpired history is never deleted for space; a full outbox refuses new work instead of dropping events. |
+| Duplicates and conflicting replays | Idempotent insertion on the random `event_id`; identical re-delivery is ignored; conflicting content is an integrity failure that overwrites nothing. |
+| Unsafe or foreign audit files | Protected-storage filesystem rules (owner-only directory and files, no symlink, canonical `*.sqlite3`); collisions with the quota ledger and protected storage, foreign databases and newer schemas are refused; nothing is repaired or reset. |
+| External transmission | None: local SQLite only; the CLI prints to the local terminal. |
+| Mode confusion | Refused in MOCK and REPLAY; MOCK, REPLAY and cache hits create no ledger activity and therefore no audit event; synthetic tests use synthetic ledgers only. |
+
+**Known limitations:**
+
+- **Metadata stays sensitive:** audit history reveals activity volume and timing, limit names, amounts, reservation ids and outcome mix. Protect the file like the quota ledger. It is not encrypted; no second cryptographic subsystem was added.
+- **No tamper evidence:** a local user with write access can alter, delete or fabricate history in either database. Backups, restores and concurrently used copies of a ledger can produce history that no longer matches the ledger (see ARCHITECTURE).
+- **Coverage gaps by design:** transitions before activation, while deactivated, or made by code older than M08.2 (which refuses v5 ledgers once restarted, but a still-running older process could write without events) are not in the history. Stop every gateway process before activating auditing.
+- **Deactivation:** refused while events are pending or reservations are RESERVED or DISPATCHED; with UNKNOWN reservations only with `--accept-uncovered-unknown`, recorded as an incomplete end. Reactivation is a new epoch marked as following a gap.
+- **Disk exhaustion:** capacities count events, not bytes. A failing audit filesystem stops delivery without loss; a failing ledger filesystem stops quota operations (fail closed), and no reconciliation is guaranteed then.
+- **Trigger clock:** the manual marker clear is timestamped with SQLite's wall clock, not the ledger's monotonic transaction clock.
+- **Trusted host:** the same POSIX trust assumptions as the quota ledger and protected storage apply.
