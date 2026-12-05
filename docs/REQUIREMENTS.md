@@ -1,6 +1,6 @@
 # Requirements and traceability
 
-M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07.1 implements the execution-mode policy and the deterministic offline mock part of FR-008; M07.2 the protected storage; M07.3 the opt-in record and offline replay parts of FR-008 with SEC-004 and SEC-005 recording controls; M07.4 the opt-in exact cache part of FR-008 and local storage administration (READY_FOR_REVIEW, offline only); M08–M09 are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
+M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07.1 implements the execution-mode policy and the deterministic offline mock part of FR-008; M07.2 the protected storage; M07.3 the opt-in record and offline replay parts of FR-008 with SEC-004 and SEC-005 recording controls; M07.4 the opt-in exact cache part of FR-008 and local storage administration (M07 VALIDATED 2026-12-05, offline integration); M08.1 the process-local metrics part of FR-009 (READY_FOR_REVIEW, offline only); the rest of M08 and M09 are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
 
 | ID | Requirement | Milestone |
 | --- | --- | --- |
@@ -102,3 +102,10 @@ M00–M06 requirements are implemented and offline tested (see the traceability 
 - **SEC-005:** cache entries are principal-bound, keyed in their own category and encrypted; integrity, key and substitution failures fail closed without dispatch; tools, streaming, truncated, failed and `UNKNOWN` results are never cached.
 - **SEC-M07-10:** the cache identity covers the principal, identity version, full canonical request, requested and selected aliases and the effective target identity; renewable evidence timestamps are excluded; unclassified registry, request or message fields fail closed.
 - **SEC-M07-11:** administration deletes rows only, never files; destructive commands require an explicit selector or confirmation; no secret is accepted in argv.
+
+## M08.1 implementation traceability (observability and metrics)
+
+- **FR-M08-01:** an authenticated `GET /metrics` endpoint exposes bounded, process-local gateway, provider, quota, cache, replay, recording and mock metrics in the Prometheus text format (`test_metrics_m08.py`, `examples/metrics_offline.py`, `scripts/validate_docker.sh` step 7).
+- **FR-M08-02:** gateway request, upstream attempt and storage lookup durations are measured separately with a monotonic clock and fixed buckets; streams are measured until their terminal event.
+- **SEC-M08-01:** metric labels come from closed sets; no secret, content, identifier or path is exposed; cardinality is bounded under hostile input.
+- **SEC-M08-02:** metrics are observational: no authorization, quota, routing, retry or dispatch decision reads them, and they are not the quota ledger.

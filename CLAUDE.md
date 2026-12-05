@@ -4,8 +4,8 @@
 
 ## Start of every session
 
-1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M07_4_VALIDATION_REPORT.md`; see also `M07_3_VALIDATION_REPORT.md`, `M07_2_VALIDATION_REPORT.md`, `M07_1_VALIDATION_REPORT.md` and `M06_VALIDATION_REPORT.md`).
-   Current milestone: M08 (IN_PROGRESS) on branch `m08-observability`. M07 is VALIDATED (2026-12-05, offline integration only; real-provider RECORD and CACHE not validated). M08 order: M08.1 Observability & Metrics (authorized) → M08.2 Persistent Audit History → M08.3 Operator Diagnostics → M08.4 Reliability & Fault Injection. Each sub-milestone needs explicit owner authorization.
+1. Read `AGENTS.md`, `docs/ROADMAP.md` and the latest report in `docs/milestones/` (currently `M08_1_VALIDATION_REPORT.md`; see also `M07_4_VALIDATION_REPORT.md`, `M07_3_VALIDATION_REPORT.md`, `M07_2_VALIDATION_REPORT.md`, `M07_1_VALIDATION_REPORT.md` and `M06_VALIDATION_REPORT.md`).
+   Current milestone: M08 (IN_PROGRESS) on branch `m08-observability`. M07 is VALIDATED (2026-12-05, offline integration only; real-provider RECORD and CACHE not validated). M08 order: M08.1 Observability & Metrics (VALIDATED 2026-12-05, offline only; committed on `m08-observability`) → M08.2 Persistent Audit History → M08.3 Operator Diagnostics → M08.4 Reliability & Fault Injection. Each sub-milestone needs explicit owner authorization.
 2. Inspect the repository: `git status --short`, `git log` (the repository may still have no commits, so untracked files are real project code).
 3. Work only on the milestone the owner has explicitly authorized. Stop after it, report, and wait. Never start the next milestone and never mark a milestone VALIDATED: only the owner does.
 

@@ -115,3 +115,33 @@ M06.1 adds `tests/integration/test_gemini_continuation.py` and `tests/unit/test_
 - **`tests/integration/test_storage_admin_m07.py`** (12 tests): sanitized `stats`; `list` returns only the principal's metadata, bounded by the limit; `delete` removes exactly one own entry and answers "not found" for a wrong category, another principal or a missing id; `purge` is a dry run unless the category is confirmed, and spares recordings and other principals; `cleanup` removes only expired entries; a wrong or invalid key and disabled storage fail closed; a missing store is never created; principal commands need the gateway key; no secret flags exist; the CLI loads no provider, quota, registry, routing, credential, core, HTTP or framework module.
 - **Unchanged:** the 849 earlier tests are kept unmodified.
 - **Docker:** `scripts/validate_docker.sh` step 9/11 runs a LIVE cache miss and hit through the fake provider in the `--network none` image (tmpfs, synthetic key). It checks `usage: null`, no new provider call or reservation and no plaintext. The CLI child process then lists the entry (metadata only) and deletes it, and the next lookup misses.
+
+## M08.1 metrics tests
+
+- **`tests/integration/test_metrics_m08.py`** (42 tests; synthetic keys, in-process providers or `httpx.MockTransport`, temporary databases):
+  - **collector:** a bounded, documented inventory; unknown label values become `other`; undeclared labels, negative counter updates and NaN durations are isolated and counted; fixed histogram buckets with no retained samples; bounded cardinality under 5,000 distinct inputs; thread safety under 8 threads;
+  - **endpoint:** 401 without a key, with a wrong key or with another scheme, and the failures are counted; scraping is not an LLM request and touches no resolver, service, quota manager or ledger; `/health` and `/version` are unchanged;
+  - **live counters:**
+    - a success (requests, 2xx, attempts, reservation, DISPATCHED and COMMITTED, confirmed tokens, durations);
+    - provider failures, rate limits and timeouts (UNKNOWN, not COMMITTED; no confirmed tokens);
+    - local rejections: quota exhausted, unknown model, invalid body, unauthenticated, none with a provider attempt;
+    - a policy refusal reserves nothing;
+    - two attempts for one virtual request (rate limit, then fallback) are counted once each, with one gateway request;
+  - **modes:**
+    - MOCK: synthetic success and scenario errors, with no provider or quota metrics and no quota database;
+    - RECORD: recorded, duplicate refusal and storage failure;
+    - REPLAY: hit and miss, with no provider or quota metrics;
+    - cache: hit, miss, bypass and write failures; a hit while quota is exhausted;
+  - **lifecycle:**
+    - concurrent requests return the in-flight gauge to zero, and the gauge is 1 during a request;
+    - a cancelled upstream attempt is counted once, as `cancelled`, with UNKNOWN;
+    - middleware cancellation, interruption and internal errors are terminal once and leak no message;
+    - a stream success is measured to the end with confirmed tokens;
+    - an interrupted upstream stream is an error outcome (UNKNOWN);
+    - a client disconnect mid-stream is `interrupted`;
+    - cache hits do not contaminate upstream latency;
+  - **final targeted checks:** an unexpected provider exception and an interrupted upstream stream are one failed attempt each; a routing candidate that is never tried is not an attempt; a collector failure is counted once without recursion, cannot make the in-flight gauge drift, and never prevents COMMITTED or UNKNOWN reconciliation;
+  - **privacy:** no prompt, answer, key, alias, account, credential reference, path or completion id appears in the exposition; hostile aliases and bearers cannot grow it or inject lines; scraping does not modify protected storage; offline metrics open no live database;
+  - **example:** `examples/metrics_offline.py` passes its 11 steps in a clean subprocess and refuses any `ZEROCOST_*` variable.
+- **Unchanged:** the 939 earlier tests are kept unmodified.
+- **Docker:** `scripts/validate_docker.sh` step 7/12 scrapes the running MOCK server over HTTP inside the `--network none` image: 401 without the key; with the key, the Prometheus text format with synthetic counters only, no provider or quota activity, in-flight 0 and no key in the text.

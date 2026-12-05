@@ -113,7 +113,8 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 ## M08 - Observability & Reliability
 
 - **Status:** IN_PROGRESS (baseline: the consolidated M07 commit on `main`; branch `m08-observability`).
-- **Sub-milestones (owner decision, 2026-12-05):** M08.1 Observability & Metrics (authorized); M08.2 Persistent Audit History; M08.3 Operator Diagnostics; M08.4 Reliability & Fault Injection. Each needs explicit owner authorization. M08.2 must preserve sanitized quota history, including `UNKNOWN` reservations, beyond the operational quota retention window.
+- **M08.1 (Observability & Metrics): VALIDATED (2026-12-05; offline only, owner-reported).** A bounded, process-local, observational metrics collector, authenticated `GET /metrics` in the Prometheus text format, and request, stream and upstream-attempt lifecycle timing. No new dependency or external telemetry; quota schema v4 unchanged. See [M08_1_VALIDATION_REPORT](milestones/M08_1_VALIDATION_REPORT.md).
+- **Sub-milestones (owner decision, 2026-12-05):** M08.1 Observability & Metrics (VALIDATED); M08.2 Persistent Audit History; M08.3 Operator Diagnostics; M08.4 Reliability & Fault Injection. Each needs explicit owner authorization. M08.2 must preserve sanitized quota history, including `UNKNOWN` reservations, beyond the operational quota retention window.
 - **Objective:** Make service behavior observable and robust.
 - **Scope:** Sanitized structured logs, metrics, timeouts and reliability. Backlog (owner decision, 2026-12-04): a separate, privacy-conscious audit history of reservations and a configurable retention policy for the operational quota database, which today prunes finalized rows after the longest window.
 - **Dependencies:** M07

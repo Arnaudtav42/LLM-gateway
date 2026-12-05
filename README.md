@@ -123,6 +123,22 @@ See [ARCHITECTURE](docs/ARCHITECTURE.md#m074-exact-cache-live-opt-in) and [SECUR
 
 `sh scripts/validate_docker.sh` reproducibly validates the image offline with synthetic data ([details](docs/TESTING.md#m06-v-operational-validation)). Tests block socket connections and DNS and use injected fake providers or HTTP mock transports; they require no credentials. Compose binds localhost only. Building requires the base images and locked packages. The gateway image runs as a non-root user.
 
+## Metrics (M08.1)
+
+`GET /metrics` returns process-local gateway metrics in the Prometheus text format, and requires the gateway key:
+
+```sh
+curl -s -H "Authorization: Bearer $ZEROCOST_GATEWAY_API_KEY" http://127.0.0.1:8000/metrics
+```
+
+It covers requests, status classes, sanitized error codes, in-flight requests and durations; upstream attempts and their latency; quota transitions reported by the ledger; confirmed provider tokens; and cache, replay, recording and mock outcomes. Labels come from fixed sets: never prompts, aliases, keys or identifiers. Counters reset when the process restarts, and each worker has its own. Metrics are not quota accounting or billing evidence. There is no external telemetry. Offline demonstration:
+
+```sh
+env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/metrics_offline.py
+```
+
+See [ARCHITECTURE](docs/ARCHITECTURE.md#m081-observability-and-metrics) and [SECURITY](docs/SECURITY.md#m081-metrics-privacy-and-trust-boundary).
+
 ## Scope and license
 
 The registry is startup-loaded. Hot reload and the exact cache are not implemented; RECORD and REPLAY are described above. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.

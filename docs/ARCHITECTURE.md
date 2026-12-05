@@ -533,3 +533,72 @@ There is no atomicity across the quota database and the protected store: a crash
 | `purge --category C [--confirm C]` | the principal's entries in one category | without `--confirm`: dry run reporting the count; `--confirm` must repeat the category; reports the count deleted |
 
 It deletes rows only, never the database file, its WAL or its directory. Output is JSON; errors are one sanitized line (`storage admin: <code>`, exit 2). Entry ids are random and reveal nothing about the request. Running it while the gateway runs is safe at the SQLite transaction level; a deleted entry simply becomes a miss.
+
+## M08.1 observability and metrics
+
+Implementation: `observability/metrics.py` (collector, inventory, Prometheus rendering), `RequestMetrics` and `GET /metrics` in `main.py`, and observation calls at the existing boundaries in `core/service.py`. There is no new dependency, background worker, disk or network I/O, or external telemetry.
+
+### Semantics
+
+- **Observational only.** No code reads a metric to authorize, route, reserve, retry, fall back or dispatch. Metrics are not the quota ledger and not billing evidence: the ledger (schema v4, unchanged) remains the only accounting record.
+- **Process-local.** One collector per `CompletionService`, created at startup. Counters start at zero when the process starts (`zerocost_process_start_time_seconds` shows when). Each worker process has its own collector. There is no durable or distributed aggregation; persistent history is M08.2.
+- **Bounded.** Every metric and label is declared in `INVENTORY`, and each label has a closed set of allowed values. Any other value is recorded as `other`. Error codes are restricted to the codes of `GatewayError` subclasses defined in the code, plus `request_too_large`, `invalid_request` and `internal_error`. Histograms keep fixed buckets (0.005 s to 120 s, plus `+Inf`), a sum and a count, never samples. Memory is bounded by the declarations, whatever the input.
+- **Isolated.** A failure inside the collector increments `zerocost_metrics_errors_total` and never reaches the caller. Only `Exception` is caught, so cancellation is never swallowed. Every public observation method is guarded as a whole, so an observation placed before mandatory quota reconciliation cannot prevent it, and counting a failure never re-enters the guarded path. The in-flight gauge is a plain integer under the lock, so it cannot drift. One lock makes updates thread-safe, since quota and storage calls run in worker threads. Rendering copies one consistent snapshot.
+- **Clock.** Durations use `time.monotonic()` and are in seconds.
+
+### Inventory
+
+| Metric | Type | Labels (allowed values) | Event |
+| --- | --- | --- | --- |
+| `zerocost_gateway_requests_total` | counter | `mode` (mock, replay, record, live); `outcome` (success, error, cancelled, interrupted) | one per HTTP request to `/v1/chat/completions`, authenticated or not, at its end |
+| `zerocost_gateway_responses_total` | counter | `mode`; `status_class` (2xx–5xx) | the HTTP status sent (500 when an unhandled exception escapes) |
+| `zerocost_gateway_errors_total` | counter | `mode`; `code` (sanitized gateway error codes) | a request that ended with a gateway error code, including in-stream errors |
+| `zerocost_gateway_requests_in_flight` | gauge | `mode` | +1 on receipt, −1 in a `finally` after the last body byte |
+| `zerocost_gateway_request_duration_seconds` | histogram | `mode`; `outcome` | receipt to last response byte (whole stream) |
+| `zerocost_gateway_streams_total` | counter | `mode`; `outcome` (success, error, interrupted) | one per started SSE stream, at its terminal event |
+| `zerocost_authentication_failures_total` | counter | `endpoint` (completions, models, metrics) | a gateway authentication refusal (401) |
+| `zerocost_provider_attempts_total` | counter | `provider` (groq, gemini, openrouter); `outcome` (success, rate_limited, timeout, invalid_response, authentication_error, error, cancelled) | one per actual upstream invocation, after the bound dispatch transition |
+| `zerocost_provider_attempt_duration_seconds` | histogram | `provider`; `outcome` | duration of that invocation (the whole stream when streaming) |
+| `zerocost_routing_fallback_attempts_total` | counter | none | a virtual-alias attempt started after an earlier dispatched attempt failed |
+| `zerocost_quota_reservations_total` | counter | none | `reserve` returned a reservation (RESERVED) |
+| `zerocost_quota_refusals_total` | counter | `reason` (quota_exhausted, cooldown) | `reserve` or `check_cooldowns` raised `LocalQuotaExhausted` |
+| `zerocost_quota_transitions_total` | counter | `state` (DISPATCHED, COMMITTED, UNKNOWN, RELEASED) | `dispatch` returned (DISPATCHED); `finish` returned its state (COMMITTED or UNKNOWN); `release` returned (RELEASED) |
+| `zerocost_provider_confirmed_tokens_total` | counter | `provider`; `kind` (prompt, completion) | provider-reported usage of a completion whose `finish` returned COMMITTED |
+| `zerocost_cache_lookups_total` | counter | `outcome` (hit, miss, bypass, integrity_error, unavailable) | one cache decision per cache-enabled request |
+| `zerocost_cache_writes_total` | counter | `outcome` (stored, or a `not_stored` reason) | after a live miss |
+| `zerocost_cache_lookup_duration_seconds` | histogram | none | protected-store lookup of the cache candidates |
+| `zerocost_replay_lookups_total` | counter | `outcome` (hit, not_found, expired, integrity_error, alias_unauthorized, unavailable, unsupported, model_not_found) | one per REPLAY request |
+| `zerocost_replay_lookup_duration_seconds` | histogram | none | protected-store read of a recording |
+| `zerocost_recordings_total` | counter | `outcome` (recorded, the `not_recorded` reasons, refused_duplicate, refused_in_progress, refused_unsupported, refused_unavailable, refused_budget, refused_disabled) | RECORD persistence or pre-dispatch refusal |
+| `zerocost_mock_completions_total` | counter | `outcome` (success, scenario_error) | MOCK synthetic completions; scenario errors are never provider failures |
+| `zerocost_metrics_errors_total` | counter | none | internal collector failure |
+| `zerocost_process_start_time_seconds` | gauge | none | Unix time at collector start |
+
+**Quota counters count what the ledger reports:** the returned state of each ledger call made by the gateway, never a state inferred from the HTTP status. A raised ledger error records no transition. `finish` is idempotent and reports the stored state. `release` is counted when it returns, including when the reservation had already ended, in which case it is a no-op. The ledger's internal transitions are **not** counted (expiry of stale RESERVED rows, DISPATCHED→UNKNOWN recovery at startup, pruning); `quota status` remains the source for those. Confirmed tokens are provider-reported usage on COMMITTED completions only. Estimates, `UNKNOWN` accounting, replayed history and synthetic usage are never added. No "saved tokens" or "saved calls" metric is derived.
+
+### Timing boundaries and lifecycle
+
+- **Gateway request:** `RequestMetrics` is the outermost middleware on `/v1/chat/completions` only. It starts at receipt and ends when the last body message is sent; a stream is therefore measured until it ends.
+  - The outcome is `success` for a complete response below 400 with no in-stream error.
+  - It is `cancelled` if the task is cancelled before a response starts, `interrupted` if the response started but did not complete (client disconnect, send failure, cancellation mid-stream), and `error` otherwise.
+  - Exactly one observation is made per request, in a `finally` block, so the in-flight gauge always returns to its previous value.
+- **Stream:** the streaming route wraps the SSE generator and records one terminal outcome: `success` after `[DONE]`, `error` after an in-stream error event (whose code is also recorded on the request), or `interrupted` when the generator is closed early. A stream refused before it starts is an ordinary error response and is not a stream.
+- **Upstream attempt:** measured around `provider.complete`, after the reservation has moved to DISPATCHED. The outcome is classified from the exception type, and the observation is made before the existing reconciliation code runs. Cache hits, replays and mock completions never reach this boundary, so they never contaminate upstream latency.
+- **Cache and replay lookups:** measure only the protected-store read in its worker thread.
+
+### Endpoint
+
+`GET /metrics` returns the Prometheus text exposition format 0.0.4 (`text/plain; version=0.0.4`). It requires the gateway bearer, using the existing shared-key check (401 `authentication_error` otherwise; failures are counted). It reads memory only:
+- it never derives a storage principal or touches the service, provider, credentials, the quota database or the protected store;
+- it does not count as an LLM request;
+- `/health`, `/version` and `/v1/models` are unchanged.
+
+### Mode isolation
+
+- **MOCK** records gateway and `zerocost_mock_*` metrics only.
+- **REPLAY** records gateway and `zerocost_replay_*` metrics only.
+- **LIVE and RECORD** record gateway, provider and quota metrics; RECORD adds `zerocost_recordings_total`.
+- **Exact-cache hit:** records the gateway and `zerocost_cache_*` metrics only.
+- **Exact-cache miss:** follows ordinary live accounting.
+
+No mode boundary changed: metrics add no provider, credential, quota or storage access.

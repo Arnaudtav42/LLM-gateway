@@ -151,3 +151,23 @@ The opt-in LIVE exact cache reuses earlier eligible completions; the local stora
 - The store-wide `cleanup` affects expired entries of every principal; `stats` reports store-wide aggregates (counts, bytes), not per-principal ones.
 - The CLI uses the operator's master key and gateway key from the environment: whoever runs it can administer that principal (and, holding the master key, could derive any principal). It is a local operator tool, not an authorization boundary against the operator.
 - Deleting rows does not guarantee secure erasure (M07.2 limitation).
+
+## M08.1 metrics privacy and trust boundary
+
+Design: [ARCHITECTURE](ARCHITECTURE.md#m081-observability-and-metrics).
+
+| Threat | Control |
+| --- | --- |
+| Disclosure through metrics | Only declared metric names and closed label sets; values are counts, gauges and bucketed durations. No prompt, completion, tool content, key, bearer, storage key, credential, Gemini signature, body, request or principal fingerprint, provider message, account or credential identifier, path, alias or request id is ever a label or value. Tests scan the exposition for prompts, answers, keys, aliases, accounts, paths and ids. |
+| Label injection and cardinality attacks | Values outside the allowed set become `other`; error codes are limited to code-defined gateway codes. Requests with hostile aliases, bearers and headers do not grow the exposition (tested). Memory is bounded by the inventory. |
+| Unauthenticated scraping | `GET /metrics` requires the gateway bearer (existing shared-key check). There is no new authentication system. |
+| Metrics influencing decisions | Nothing reads metrics; quota, routing, retry, fallback and dispatch are unchanged. Instrumentation failures are isolated and counted, and never change responses or accounting. |
+| Side effects of scraping | The endpoint reads memory only: no provider, credential, quota database or protected-store access, and no mutation (tested, including in MOCK, where no quota database is created). |
+| External exfiltration | No exporter, push, network or disk I/O; the operator pulls metrics. |
+
+**Known limitations:**
+
+- **One trust domain:** every holder of the shared gateway key can read the metrics, which describe all clients' aggregate activity (volumes, error mix, provider families, cache, replay and recording outcomes, timing). There is no separate metrics credential in v0.1.0.
+- **Process-local:** counters reset on restart and are per worker. They are not evidence of usage or cost.
+- **Aggregates leak something:** aggregate timing and counts can reveal activity patterns to a key holder.
+- **Existing logs (reviewed):** the per-request log line carries a request id, a configured alias, `groq` or null, a duration and a sanitized outcome code. The diagnostics lines carry sanitized reason codes, configuration identifiers and local reservation ids. No change was needed for M08.1. Request ids remain in local logs only and never become metric labels.

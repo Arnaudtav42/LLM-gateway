@@ -133,6 +133,52 @@ def mock(gateway_key):
     print("stream=400, auth=401, synthetic header, no quota database, network none")
 
 
+def metrics(gateway_key):
+    """M08.1: authenticated Prometheus metrics of the running MOCK server (after ``mock``)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def scrape(token):
+        request = urllib.request.Request(BASE + "/metrics")
+        if token is not None:
+            request.add_header("Authorization", f"Bearer {token}")
+        try:
+            with opener.open(request, timeout=3) as response:
+                return response.status, response.headers, response.read().decode()
+        except urllib.error.HTTPError as error:
+            return error.code, error.headers, ""
+
+    if scrape(None)[0] != 401 or scrape("wrong-synthetic-key")[0] != 401:
+        fail("metrics endpoint served an unauthenticated client")
+    status, headers, text = scrape(gateway_key)
+    if status != 200 or not headers.get("Content-Type", "").startswith("text/plain; version=0.0.4"):
+        fail("metrics endpoint did not return the Prometheus text format")
+    samples = {}
+    for line in text.splitlines():
+        if line and not line.startswith("#"):
+            name_labels, _, value = line.rpartition(" ")
+            samples[name_labels] = float(value)
+
+    def total(prefix):
+        return sum(v for k, v in samples.items() if k.startswith(prefix))
+
+    if samples.get('zerocost_mock_completions_total{outcome="success"}', 0) < 1:
+        fail("mock completions were not counted")
+    if samples.get('zerocost_mock_completions_total{outcome="scenario_error"}', 0) < 1:
+        fail("synthetic scenario errors were not counted")
+    if total("zerocost_provider_") or total("zerocost_quota_"):
+        fail("MOCK reported provider or quota activity")
+    if samples.get('zerocost_gateway_requests_in_flight{mode="mock"}', 0) != 0:
+        fail("in-flight requests did not return to zero")
+    if samples.get('zerocost_authentication_failures_total{endpoint="metrics"}', 0) != 2:
+        fail("metrics authentication failures were not counted")
+    if gateway_key in text or "x-zerocost" in text.lower() or os.path.exists(DATABASE):
+        fail("metrics exposed a key or MOCK created the quota database")
+    print(
+        "metrics: 401 without the key, Prometheus text with it; synthetic counters only, no "
+        "provider or quota activity, in-flight 0, no key in the exposition"
+    )
+
+
 def storage():
     """M07.2: protected storage primitives in the image, on tmpfs, with a synthetic key."""
     import stat as stat_module
@@ -651,6 +697,8 @@ if __name__ == "__main__":
         runtime(sys.argv[2])
     elif command == "mock" and len(sys.argv) == 3:
         mock(sys.argv[2])
+    elif command == "metrics" and len(sys.argv) == 3:
+        metrics(sys.argv[2])
     elif command == "storage":
         storage()
     elif command == "record_replay":
@@ -663,6 +711,7 @@ if __name__ == "__main__":
         verify(sys.argv[2])
     else:
         fail(
-            "usage: runtime <key> | mock <key> | storage | record_replay | exact_cache"
+            "usage: runtime <key> | mock <key> | metrics <key> | storage | record_replay"
+            " | exact_cache"
             " | reserve | verify <id>"
         )

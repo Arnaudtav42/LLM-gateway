@@ -38,6 +38,7 @@ from zerocost_gateway.domain.errors import (
     ProviderAuthenticationError,
     ProviderRateLimitError,
     ProviderResponseError,
+    ProviderTimeoutError,
     ProviderUnavailableError,
     QuotaConfigurationError,
     RecordingBudgetExhaustedError,
@@ -56,6 +57,7 @@ from zerocost_gateway.domain.errors import (
     UnsupportedCapabilityError,
     ZeroCostPolicyError,
 )
+from zerocost_gateway.observability.metrics import Metrics
 from zerocost_gateway.providers.base import LLMProvider
 from zerocost_gateway.quotas.manager import manager_for, target_scopes
 from zerocost_gateway.routing.models import ExecutionAttempt
@@ -77,6 +79,25 @@ from zerocost_gateway.security.modes import (
 from zerocost_gateway.settings import Settings
 
 logger = logging.getLogger("zerocost_gateway.requests")
+# M08.1: sanitized error codes to bounded metric outcomes.
+RECORDING_REFUSALS = {
+    "recording_exists": "refused_duplicate",
+    "recording_in_progress": "refused_in_progress",
+    "recording_unsupported": "refused_unsupported",
+    "recording_unavailable": "refused_unavailable",
+    "storage_unavailable": "refused_unavailable",
+    "storage_budget_exhausted": "refused_budget",
+    "recording_disabled": "refused_disabled",
+}
+REPLAY_OUTCOMES = {
+    "replay_not_found": "not_found",
+    "replay_expired": "expired",
+    "recording_integrity": "integrity_error",
+    "replay_alias_unauthorized": "alias_unauthorized",
+    "storage_unavailable": "unavailable",
+    "recording_unsupported": "unsupported",
+    "model_not_found": "model_not_found",
+}
 # WARNING level so it reaches stderr without logging configuration. Only sanitized codes,
 # configuration identifiers and local IDs: never bodies, prompts, arguments, headers or keys.
 diagnostics = logging.getLogger("zerocost_gateway.diagnostics")
@@ -101,6 +122,8 @@ class CompletionService:
         self._recording_lock = threading.Lock()
         self._recording_inflight = set()
         self.registry = registry
+        # M08.1: process-local, observational metrics; never read by any decision.
+        self.metrics = Metrics(settings.execution_mode)
         self.provider_factory = provider_factory
         self._clock = monotonic
         self.stream_transport = stream_transport
@@ -264,9 +287,16 @@ class CompletionService:
             recording = None
             if self.settings.execution_mode == "record":
                 # Scope, consent, storage and duplicates are checked before any dispatch.
-                recording = await asyncio.to_thread(
-                    self._record_prepare, request, storage_principal
-                )
+                try:
+                    recording = await asyncio.to_thread(
+                        self._record_prepare, request, storage_principal
+                    )
+                except GatewayError as exc:
+                    self.metrics.inc(
+                        "zerocost_recordings_total",
+                        outcome=RECORDING_REFUSALS.get(exc.code, "other"),
+                    )
+                    raise
             try:
                 alias, result = await self._live_complete(
                     request, owner_attested_local, request_id, stream_sink, client_identity
@@ -275,6 +305,10 @@ class CompletionService:
                 if recording is not None:
                     headers = await asyncio.to_thread(
                         self._record_persist, recording, alias, result
+                    )
+                    self.metrics.inc(
+                        "zerocost_recordings_total",
+                        outcome=headers.get("X-ZeroCost-Recording-Reason", "recorded"),
                     )
                     if response_headers is not None:
                         response_headers.update(headers)
@@ -383,31 +417,55 @@ class CompletionService:
                 request, owner_attested_local, request_id, stream_sink, client_identity
             )
 
-        reason = "request_ineligible" if stream_sink is not None else None
-        if reason is None:
-            reason = cache.cache_bypass_reason(request)  # fails closed on contract drift
-        if reason is None:
-            if self.store is None or principal is None:
-                raise CacheUnavailableError()
-            candidates = await asyncio.to_thread(
-                self._cache_candidates, request, owner_attested_local, request_id
-            )
-            keyed = await asyncio.to_thread(self._cache_keys, request, principal, candidates)
-            if keyed is None:
-                reason = "request_ineligible"
+        def decided(outcome):
+            self.metrics.inc("zerocost_cache_lookups_total", outcome=outcome)
+
+        try:
+            reason = "request_ineligible" if stream_sink is not None else None
+            if reason is None:
+                reason = cache.cache_bypass_reason(request)  # fails closed on contract drift
+            if reason is None:
+                if self.store is None or principal is None:
+                    raise CacheUnavailableError()
+                candidates = await asyncio.to_thread(
+                    self._cache_candidates, request, owner_attested_local, request_id
+                )
+                keyed = await asyncio.to_thread(self._cache_keys, request, principal, candidates)
+                if keyed is None:
+                    reason = "request_ineligible"
+            if reason is None:
+                started = time.monotonic()
+                try:
+                    hit = await asyncio.to_thread(self._cache_lookup, request, principal, keyed)
+                finally:
+                    self.metrics.observe(
+                        "zerocost_cache_lookup_duration_seconds", time.monotonic() - started
+                    )
+        except CacheIntegrityError:
+            decided("integrity_error")
+            raise
+        except CacheUnavailableError:
+            decided("unavailable")
+            raise
         if reason is not None:
+            decided("bypass")
             alias, result = await live()
             emit({cache.CACHE_HEADER: cache.BYPASS, cache.CACHE_REASON_HEADER: reason})
             return self._response(alias, result)
-        hit = await asyncio.to_thread(self._cache_lookup, request, principal, keyed)
         if hit is not None:
+            decided("hit")  # a hit is never a provider attempt or provider success
             emit({cache.CACHE_HEADER: cache.HIT})
             return hit
+        decided("miss")
         writable = await asyncio.to_thread(self._cache_writable)
         alias, result = await live()
         response = self._response(alias, result)
         outcome = await asyncio.to_thread(
             self._cache_store, request, principal, alias, result, writable
+        )
+        self.metrics.inc(
+            "zerocost_cache_writes_total",
+            outcome=outcome.get(cache.CACHE_REASON_HEADER, cache.STORED),
         )
         emit({cache.CACHE_HEADER: cache.MISS, **outcome})
         return response
@@ -714,6 +772,18 @@ class CompletionService:
         return {RECORDING_HEADER: NOT_RECORDED, RECORDING_REASON_HEADER: reason}
 
     async def _replay_complete(self, request, principal):
+        """REPLAY with its observed outcome (M08.1); see ``_replay_serve``."""
+        try:
+            response = await self._replay_serve(request, principal)
+        except GatewayError as exc:
+            self.metrics.inc(
+                "zerocost_replay_lookups_total", outcome=REPLAY_OUTCOMES.get(exc.code, "other")
+            )
+            raise
+        self.metrics.inc("zerocost_replay_lookups_total", outcome="hit")
+        return response
+
+    async def _replay_serve(self, request, principal):
         """Serve an exact protected recording: no provider, credential, quota or routing."""
         from zerocost_gateway.core.recording import (
             RECORDING_CATEGORY,
@@ -736,6 +806,7 @@ class CompletionService:
         if self.store is None or principal is None:
             raise StorageServiceUnavailableError()
         fingerprint = self._recording_fingerprint(request, principal)
+        started = time.monotonic()
         try:
             alias, payload = await asyncio.to_thread(
                 self.store.get, principal, RECORDING_CATEGORY, fingerprint
@@ -748,6 +819,10 @@ class CompletionService:
             raise RecordingIntegrityError() from None
         except StorageError:
             raise StorageServiceUnavailableError() from None
+        finally:
+            self.metrics.observe(
+                "zerocost_replay_lookup_duration_seconds", time.monotonic() - started
+            )
         # A stored alias is data, never authorization: it must be authorized here too.
         if is_reserved_mock_alias(alias) or alias not in authorized:
             raise ReplayAliasUnauthorizedError()
@@ -926,6 +1001,8 @@ class CompletionService:
                     if attempts >= profile.max_provider_attempts:
                         raise RoutingBudgetError()
                     attempt = ExecutionAttempt(uuid.uuid4().hex, request_id, candidate.target_id)
+                    if attempts:  # an earlier attempt was dispatched and failed
+                        self.metrics.inc("zerocost_routing_fallback_attempts_total")
                     physical = request.model_copy(update={"model": candidate.public_alias})
                     try:
                         result = await self._registry_complete(
@@ -1017,8 +1094,8 @@ class CompletionService:
         logical_id = attempt.parent_request_id if attempt is not None else request_id
         binding = binding_for(self.settings, self.registry, target, scopes, logical_id, attempt_id)
         request_digest = request_fingerprint(request)
-        reservation, limits = await asyncio.to_thread(
-            manager.reserve, scopes, verified, request, attempt_id, binding=binding
+        reservation, limits = await self._quota(
+            "reserve", manager.reserve, scopes, verified, request, attempt_id, binding=binding
         )
         if attempt is not None:
             attempt.reservation_id = reservation
@@ -1045,10 +1122,40 @@ class CompletionService:
             from zerocost_gateway.domain.errors import QuotaPersistenceError
 
             try:
-                await asyncio.to_thread(manager.repository.release, reservation)
+                await self._quota("release", manager.repository.release, reservation)
             except GatewayError:
                 pass
             raise QuotaPersistenceError() from None
+
+    async def _quota(self, kind, operation, *args, **kwargs):
+        """Run one quota-ledger operation in a thread and observe its reported result.
+
+        Only what the ledger reports is counted: a raised error records no transition.
+        The operation, its arguments and its errors are unchanged.
+        """
+        try:
+            result = await asyncio.to_thread(operation, *args, **kwargs)
+        except LocalQuotaExhausted:
+            if kind in {"reserve", "cooldown"}:
+                reason = "cooldown" if kind == "cooldown" else "quota_exhausted"
+                self.metrics.inc("zerocost_quota_refusals_total", reason=reason)
+            raise
+        self.metrics.quota_event(kind, result)
+        return result
+
+    @staticmethod
+    def _attempt_outcome(exc):
+        if isinstance(exc, asyncio.CancelledError):
+            return "cancelled"
+        if isinstance(exc, ProviderRateLimitError):
+            return "rate_limited"
+        if isinstance(exc, (ProviderTimeoutError, TimeoutError)):
+            return "timeout"
+        if isinstance(exc, ProviderResponseError):
+            return "invalid_response"
+        if isinstance(exc, ProviderAuthenticationError):
+            return "authentication_error"
+        return "error"
 
     def _get_quota_manager(self):
         with self._quota_init_lock:
@@ -1158,12 +1265,13 @@ class CompletionService:
 
         try:
             recheck()
-            await asyncio.to_thread(manager.repository.check_cooldowns, scopes)
+            await self._quota("cooldown", manager.repository.check_cooldowns, scopes)
             credential = resolve()
             current_limits, demand = recheck()
             if deadline_at is not None and self._clock() >= deadline_at:
                 raise RoutingBudgetError()
-            await asyncio.to_thread(
+            await self._quota(
+                "dispatch",
                 manager.repository.dispatch,
                 reservation,
                 binding.target_id,
@@ -1175,7 +1283,7 @@ class CompletionService:
                 attempt.dispatched = True
         except BaseException:
             try:
-                await asyncio.to_thread(manager.repository.release, reservation)
+                await self._quota("release", manager.repository.release, reservation)
             except GatewayError:
                 pass
             raise
@@ -1183,7 +1291,8 @@ class CompletionService:
             # A database lock wait can outlast an attestation; recheck after it.
             recheck()
         except BaseException:
-            await asyncio.to_thread(
+            await self._quota(
+                "finish",
                 manager.repository.finish,
                 reservation,
                 limits,
@@ -1194,7 +1303,8 @@ class CompletionService:
             )
             raise
         if deadline_at is not None and self._clock() >= deadline_at:
-            await asyncio.to_thread(
+            await self._quota(
+                "finish",
                 manager.repository.finish,
                 reservation,
                 limits,
@@ -1208,6 +1318,9 @@ class CompletionService:
         try:
             result = await provider.complete(request, route or target, credential)
         except BaseException as exc:
+            self.metrics.provider_attempt(
+                target.provider_id, self._attempt_outcome(exc), time.monotonic() - started
+            )
             if attempt is not None and isinstance(exc, GatewayError):
                 self.routing_stats.observe(attempt.target_id, False, time.monotonic() - started)
                 attempt.outcome = exc.code
@@ -1219,7 +1332,8 @@ class CompletionService:
                 if isinstance(exc, ProviderRateLimitError)
                 else None
             )
-            await asyncio.to_thread(
+            await self._quota(
+                "finish",
                 manager.repository.finish,
                 reservation,
                 limits,
@@ -1231,10 +1345,12 @@ class CompletionService:
                 binding=binding,
             )
             raise
+        self.metrics.provider_attempt(target.provider_id, "success", time.monotonic() - started)
         if attempt is not None:
             self.routing_stats.observe(attempt.target_id, True, time.monotonic() - started)
             attempt.outcome = "success"
-        accounting = await asyncio.to_thread(
+        accounting = await self._quota(
+            "finish",
             manager.repository.finish,
             reservation,
             limits,
@@ -1245,6 +1361,8 @@ class CompletionService:
         )
         # The ledger's own final state (M07.3 records only COMMITTED results).
         result = dataclasses.replace(result, accounting=accounting)
+        if accounting == "COMMITTED" and result.usage is not None:
+            self.metrics.confirmed_usage(target.provider_id, result.usage)
         # Validate completed tool calls only after actual usage has been reconciled.
         self._post_check(request, result, target)
         from zerocost_gateway.providers.gemini_native import GeminiNativeProvider
@@ -1312,8 +1430,14 @@ class CompletionService:
                 # A configured live alias is never served, and never dispatched, offline.
                 raise ZeroCostPolicyError("dispatch_denied")
             raise ModelNotFoundError()
-        result = MockEngine(self.settings).complete(request)
+        try:
+            result = MockEngine(self.settings).complete(request)
+        except GatewayError:
+            # A synthetic scenario error: never a provider attempt or provider failure.
+            self.metrics.inc("zerocost_mock_completions_total", outcome="scenario_error")
+            raise
         self._post_check(request, result, None)
+        self.metrics.inc("zerocost_mock_completions_total", outcome="success")
         response = self._response(request.model, result)
         response["system_fingerprint"] = SYNTHETIC_FINGERPRINT
         return response
