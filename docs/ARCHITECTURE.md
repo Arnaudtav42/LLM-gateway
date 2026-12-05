@@ -407,7 +407,7 @@ There is no atomicity across the quota database and the protected store: a crash
 
 ### Duplicate policy
 
-A recording is a captured execution, not a refreshed cache entry. An unexpired recording for the same principal and identity is never overwritten: RECORD refuses the request before dispatch (409 `recording_exists`) and never returns the stored content. Concurrent identical requests in one process: the second is refused before dispatch (409 `recording_in_progress`). Across processes, both may dispatch; the first commit wins, and the other returns its live completion with `not_recorded` / `recording_exists` (both executions are accounted). To replace a recording, it must first be removed by the operator or expire. M07.3 ships **no per-recording deletion tool**: the operator either waits for the retention period to end (the next RECORD then replaces it) or stops the gateway and deliberately moves or deletes the whole protected database. A narrow deletion command is a follow-up.
+A recording is a captured execution, not a refreshed cache entry. An unexpired recording for the same principal and identity is never overwritten: RECORD refuses the request before dispatch (409 `recording_exists`) and never returns the stored content. Concurrent identical requests in one process: the second is refused before dispatch (409 `recording_in_progress`). Across processes, both may dispatch; the first commit wins, and the other returns its live completion with `not_recorded` / `recording_exists` (both executions are accounted). To replace a recording, it must first be removed by the operator or expire. Since M07.4, the operator deletes exactly that recording with the storage CLI (`python -m zerocost_gateway.storage.admin list --category recording`, then `delete --category recording --entry-id <id>`; see [Protected storage administration](#protected-storage-administration-m074)); the next RECORD of the same request then dispatches and records again. Deleting the protected database to replace one recording is not recommended: it destroys every other recording and cache entry. The duplicate policy itself is unchanged: an unexpired recording is still never overwritten by RECORD.
 
 ### REPLAY
 
@@ -430,7 +430,7 @@ Every REPLAY response, including errors, carries `X-ZeroCost-Synthetic: replay`.
 | --- | --- | --- | --- |
 | `recording_disabled` | 503 | RECORD without store or consent (normally refused at startup) | No: configuration |
 | `recording_unsupported` | 400 | Request outside the recordable scope | No |
-| `recording_exists` | 409 | Unexpired recording exists | No: wait for expiry or remove the store (no per-recording tool yet) |
+| `recording_exists` | 409 | Unexpired recording exists | No: wait for expiry, or delete that one recording with the M07.4 storage CLI |
 | `recording_in_progress` | 409 | Same request being recorded | After the first completes (it will then be `recording_exists`) |
 | `recording_unavailable` | 503 | Store check failed before dispatch | Only after the operator fixes storage |
 | `storage_budget_exhausted` | 507 | Budget cannot hold another recording | After cleanup or a larger budget |
@@ -444,3 +444,92 @@ The gateway never retries. OpenAI SDKs retry 409 and 5xx by default; RECORD and 
 ### Retention and key custody
 
 Recordings use the M07.2 recording retention (default 7 days, `ZEROCOST_STORAGE_RECORDING_RETENTION_SECONDS`) and the logical budget. Expired recordings are pruned by the next write or by `cleanup()`; there is no background worker. The storage key must be stored like a credential, outside the repository; losing it makes every recording unreadable, and a different key makes the store refuse to open.
+
+## M07.4 exact cache (LIVE, opt-in)
+
+Implementation: `core/cache.py` (scope, identity, field classification, headers), `CompletionService._cached_complete` and its helpers in `core/service.py`, the `exact_cache` category of the M07.2 `ProtectedStore`. The cache wraps the unchanged LIVE pipeline; it adds no provider call, retry, fallback, permission or quota rule.
+
+### Activation
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ZEROCOST_CACHE_ENABLED` | `false` | Turns the exact cache on |
+| `ZEROCOST_CACHE_CONSENT` | `false` | Explicit operator consent to persist eligible completion text and to reuse it (both are required) |
+
+`build_service` refuses at startup (`ExecutionModeConfigurationError`): either switch outside `ZEROCOST_EXECUTION_MODE=live` (MOCK, REPLAY and RECORD never cache); one switch without the other; the cache without protected storage (`ZEROCOST_STORAGE_ENABLED`); the cache without `ZEROCOST_LIVE_INFERENCE_ENABLED`; the cache with paid fallback. The cache does not enable live inference: it requires it. With the cache enabled, LIVE opens the protected store at startup, so a wrong key, path or database fails before serving; without it, LIVE never opens the store. A request can neither enable, disable nor bypass the cache.
+
+### Scope
+
+Cached: non-streaming chat completions without tool declarations, `tool_choice`, `stream_options` or tool history, with text, `json_object` or `json_schema` output (the M07.3 recordable scope). Stored only when the completed response is non-empty text, `finish_reason: stop`, no tool call, validated by the gateway (including the request's JSON schema) and accounted `COMMITTED`.
+
+Never cached: streaming, tools, tool history, native Gemini targets (`gemini_signature_policy` set: provider continuation state), empty or truncated output, `UNKNOWN` accounting, provider errors. Usage, provider identifiers and provider metadata are never stored (the payload is text plus `finish_reason`).
+
+Requests outside the scope are not refused: they follow the normal LIVE path and carry `X-ZeroCost-Cache: bypass` with `X-ZeroCost-Cache-Reason: request_ineligible` (non-streaming responses only; streaming responses carry no cache header).
+
+**Stochastic output.** A hit returns one earlier sampled completion for an identical request. With a temperature above zero (or the provider default) a new call could have produced different text. Enabling the cache is the operator's consent to that reuse; clients that need fresh sampling must not use a gateway with the cache enabled (no per-request opt-out exists in v0.1.0).
+
+### Identity
+
+`canonical_cache_document` builds one canonical UTF-8 JSON document. `StorageKeys.fingerprint` keys it with the `exact_cache` HMAC subkey (separate from the `recording` subkey, so the namespaces never collide) and binds the principal. Only the 32-byte digest is persisted.
+
+| Component | Source |
+| --- | --- |
+| Principal | keyed into the fingerprint (M07.2) |
+| `cache_identity_version` | `CACHE_IDENTITY_VERSION` (1) |
+| Request contract and full canonical request | M07.3 `canonical_request`: contract version, requested alias, every message, `temperature`, `top_p`, `max_tokens`, `stop`, `response_format` |
+| `requested_alias`, `selected_alias` | the alias the client sent and the physical alias that served it |
+| `target_identity` | sha256 of: the bound-dispatch target fingerprint of `binding_for` (provider, target, model, account, project, credential and secret reference, upstream model, OpenRouter upstream routing; legacy: the legacy equivalents and `provider_model`), the target id, the provider adapter type, the OpenRouter reasoning policy, the Gemini signature policy and the exact Groq reasoning controls |
+
+Excluded on purpose: renewable evidence timestamps and references, pricing timestamps, quota scopes and policies, priorities. They are rechecked as authorization before every hit, never keyed, so a routine evidence renewal does not orphan entries.
+
+**Fail closed on unclassified fields.** `FIELD_CLASSIFICATION` assigns every field of the registry `Target`, `Model`, `Provider`, `Credential` and `Account` models to identity, authorization or descriptive. A field added to one of these models without a decision, or a request/message field missing from the M07.3 field lists, makes every cacheable request fail with 503 `cache_unavailable` before any lookup or dispatch.
+
+### Authorization before every hit
+
+Before any lookup, `_cache_candidates` applies the current LIVE authorization of each physical alias, without a reservation or a secret: `require_live_dispatch`, `enforce_registry` (or `enforce` for the legacy target: target and model authorization, zero-cost and billing policy, pricing and evidence validity and expiry, owner attestation, request limits), `enforce_capabilities`, and `manager.policies` (verified scope and enabled limits). No credential is resolved to serve a hit. If authorization fails there is no lookup: the request continues through the normal LIVE path, which raises its usual error.
+
+**Routing.** Using an already accounted completion is distinct from dispatch eligibility: quota availability and cooldowns govern new dispatches only. For a physical or legacy alias, the alias itself is the only candidate. For a virtual alias, `RoutingPlanner.evaluate` runs as usual (read-only) and the candidates are, in order: the eligible targets in the normal ranked order, then targets excluded *only* for `quota_exhausted` (which includes cooldown), in configured order. Targets excluded for security policy, capability or quota configuration are never candidates. The first candidate with a live entry wins. No routing redesign was needed.
+
+A configuration change to a target's identity makes its entries unreachable (a miss); they expire normally.
+
+### Hit
+
+200 with the stored text, `finish_reason: stop`, the physical alias as `model`, `usage: null`, `system_fingerprint: zerocost-cache-v1`, a fresh `chatcmpl-cache-…` id, and `X-ZeroCost-Cache: hit`. The stored response alias must equal the authorized candidate it was keyed for, and the payload is re-validated against the request (JSON and schema). A hit makes no reservation, credential lookup, provider call or retry, and changes no cooldown or routing statistic. It does not extend the entry's TTL. No target, provider, account or entry identifier appears in the response.
+
+### Miss
+
+Before dispatch, the store must answer and the budget is checked (`available_bytes` must hold a maximum-size entry). Then the unchanged LIVE pipeline runs. After it, the result is stored if eligible. The live response is returned with `X-ZeroCost-Cache: miss` and `X-ZeroCost-Cache-Write: stored`, or `not_stored` with `X-ZeroCost-Cache-Reason` (`response_ineligible`, `accounting_unconfirmed`, `target_ineligible`, `cache_entry_exists`, `payload_too_large`, `storage_budget_exhausted`, `storage_unavailable`).
+
+### Failures
+
+| Situation | Behaviour |
+| --- | --- |
+| No entry, or expired entry | Miss: next candidate, then the normal LIVE path |
+| Authentication failure of the entry, unsupported format, key mismatch, database substitution, stored alias differs from the candidate, stored usage, contract mismatch | 500 `cache_integrity`, no dispatch |
+| Store unavailable at lookup or at the pre-dispatch budget check; identity contract drift | 503 `cache_unavailable`, no dispatch |
+| Budget cannot hold another entry | The request goes live; `not_stored` / `storage_budget_exhausted` |
+| Store failure after the live completion | The live response is returned (`not_stored` / `storage_unavailable`); no retry, accounting unchanged |
+| Another principal's entry | Invisible: an ordinary miss |
+
+There is no atomicity across the quota database and the protected store: a crash after the accounted completion and before the store commit leaves an accounted completion without an entry.
+
+### Retention and concurrency
+
+- TTL `ZEROCOST_STORAGE_CACHE_TTL_SECONDS` (default 3600 s), entry limit `ZEROCOST_STORAGE_MAX_ENTRY_BYTES` (default 256 KiB), shared logical budget `ZEROCOST_STORAGE_BUDGET_BYTES` (default 100 MiB).
+- Hits never extend the TTL. An expired entry is replaced atomically by the next stored miss (the same `BEGIN IMMEDIATE` transaction prunes expired rows and inserts).
+- Cache writes never evict anything: a full budget means `not_stored`. Recordings are never evicted for the cache.
+- No single-flight and no distributed lock: concurrent identical misses each dispatch and each are accounted; the first commit is kept and the others return `not_stored` / `cache_entry_exists`.
+
+## Protected storage administration (M07.4)
+
+`python -m zerocost_gateway.storage.admin` (`storage/admin.py`) is a local operator tool. It reads the same trusted environment as the gateway (`ZEROCOST_STORAGE_ENABLED`, `ZEROCOST_STORAGE_DATABASE`, `ZEROCOST_STORAGE_KEY`, and `ZEROCOST_GATEWAY_API_KEY` for principal-scoped commands). It accepts no secret on the command line, never creates a store (a missing database is an error), opens an existing one only under the valid master key, and imports no provider, quota, registry, routing, credential or network code.
+
+| Command | Scope | Effect |
+| --- | --- | --- |
+| `stats` | store-wide aggregates | counts by category, logical bytes, budget, entry limit, expired pending cleanup, encryption counter and limit, schema version |
+| `list [--category C] [--limit N]` | the configured principal | metadata only: random entry id, category, response alias, created, expires, expired flag, size; newest first; default 50, at most 500 |
+| `delete --category C --entry-id ID` | one entry of the principal | deletes that row; a missing entry, a wrong category and another principal's entry all give `storage_entry_not_found` |
+| `cleanup` | store-wide, expired only | deletes entries already expired (unusable anyway) for every principal |
+| `purge --category C [--confirm C]` | the principal's entries in one category | without `--confirm`: dry run reporting the count; `--confirm` must repeat the category; reports the count deleted |
+
+It deletes rows only, never the database file, its WAL or its directory. Output is JSON; errors are one sanitized line (`storage admin: <code>`, exit 2). Entry ids are random and reveal nothing about the request. Running it while the gateway runs is safe at the SQLite transaction level; a deleted entry simply becomes a miss.

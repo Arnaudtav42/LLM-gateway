@@ -1,6 +1,6 @@
 # Requirements and traceability
 
-M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07.1 implements the execution-mode policy and the deterministic offline mock part of FR-008; M07.2 the protected storage; M07.3 the opt-in record and offline replay parts of FR-008 with SEC-004 and SEC-005 recording controls; the exact cache (M07.4) and M08–M09 are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
+M00–M06 requirements are implemented and offline tested (see the traceability sections below); M07.1 implements the execution-mode policy and the deterministic offline mock part of FR-008; M07.2 the protected storage; M07.3 the opt-in record and offline replay parts of FR-008 with SEC-004 and SEC-005 recording controls; M07.4 the opt-in exact cache part of FR-008 and local storage administration (READY_FOR_REVIEW, offline only); M08–M09 are design targets. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md) (Groq, Gemini and OpenRouter Flint paths listed there); everything else is verified offline only. Milestone references identify the first intended delivery; later milestones may strengthen earlier behavior.
 
 | ID | Requirement | Milestone |
 | --- | --- | --- |
@@ -89,7 +89,16 @@ M00–M06 requirements are implemented and offline tested (see the traceability 
 ## M07.3 implementation traceability (record and replay)
 
 - **FR-M07-03:** RECORD runs the unchanged live pipeline and persists only eligible, validated, `COMMITTED` non-streaming text or JSON completions (`test_record_replay_m07.py`, `examples/record_replay_offline.py`).
-- **FR-M07-04:** REPLAY serves exact, unexpired recordings of the caller's principal for operator-authorized aliases, fully offline, with `usage: null` and `X-ZeroCost-Synthetic: replay` (`test_record_replay_m07.py`, `scripts/validate_docker.sh` step 8/10).
+- **FR-M07-04:** REPLAY serves exact, unexpired recordings of the caller's principal for operator-authorized aliases, fully offline, with `usage: null` and `X-ZeroCost-Synthetic: replay` (`test_record_replay_m07.py`, `scripts/validate_docker.sh` step 8).
 - **SEC-004:** recording is disabled by default and needs explicit operator consent (`ZEROCOST_RECORDING_CONSENT`), live authorization and protected storage; LIVE never records.
 - **SEC-005:** recordings are principal-bound, keyed and encrypted; tools, streaming, truncated, failed and `UNKNOWN` results are never recorded; replay never reaches a provider, credential or quota; misses and errors never fall back.
 - **SEC-M07-09:** request identity is a versioned, keyed fingerprint of a canonical document covering every response-affecting field; unclassified request fields make recording fail closed; prompts and canonical bytes are never persisted.
+
+## M07.4 implementation traceability (exact cache and storage administration)
+
+- **FR-M07-05:** LIVE serves an exact cached completion only after the current authorization of the alias and target, with `usage: null`, `X-ZeroCost-Cache: hit` and no reservation, credential lookup or provider call; misses run the unchanged LIVE pipeline and store only eligible `COMMITTED` results (`test_exact_cache_m07.py`, `examples/exact_cache_offline.py`, `scripts/validate_docker.sh` step 9).
+- **FR-M07-06:** a local CLI reports storage statistics and lists, deletes, cleans up and purges protected entries, metadata only, scoped to the configured principal (`test_storage_admin_m07.py`).
+- **SEC-004:** the cache is disabled by default and needs `ZEROCOST_CACHE_ENABLED` and `ZEROCOST_CACHE_CONSENT`, LIVE mode, live inference and protected storage; MOCK, REPLAY and RECORD never cache.
+- **SEC-005:** cache entries are principal-bound, keyed in their own category and encrypted; integrity, key and substitution failures fail closed without dispatch; tools, streaming, truncated, failed and `UNKNOWN` results are never cached.
+- **SEC-M07-10:** the cache identity covers the principal, identity version, full canonical request, requested and selected aliases and the effective target identity; renewable evidence timestamps are excluded; unclassified registry, request or message fields fail closed.
+- **SEC-M07-11:** administration deletes rows only, never files; destructive commands require an explicit selector or confirmation; no secret is accepted in argv.

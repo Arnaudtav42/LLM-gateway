@@ -9,7 +9,9 @@ header, body field, tool argument or alias can select or change it.
 - ``record``: the unchanged LIVE pipeline (every M05/M06 check, bound reservation and
   accounting) plus controlled persistence of eligible completions. It needs explicit
   operator recording consent and protected storage.
-- ``live``:  the M06 behaviour, unchanged. It never records.
+- ``live``:  the M06 behaviour, unchanged. It never records. With the explicit M07.4
+  opt-in (``cache_enabled`` and ``cache_consent``, protected storage required) it may
+  serve exact cached completions after re-authorizing them; see ``core/cache.py``.
 
 No mode falls back to another.
 """
@@ -55,6 +57,8 @@ def validate_mode_configuration(settings) -> None:
         raise ExecutionModeConfigurationError(
             "ZEROCOST_REPLAY_ALIASES applies only to ZEROCOST_EXECUTION_MODE=replay"
         )
+    if settings.cache_enabled or settings.cache_consent:
+        _validate_cache_configuration(settings)
     if mode == "record":
         if not settings.live_inference_enabled:
             raise ExecutionModeConfigurationError(
@@ -96,6 +100,32 @@ def validate_mode_configuration(settings) -> None:
             raise ExecutionModeConfigurationError(
                 "ZEROCOST_REPLAY_ALIASES uses the reserved mock- alias namespace"
             )
+
+
+def _validate_cache_configuration(settings) -> None:
+    """M07.4: the exact cache exists only in LIVE, with both opt-ins and protected storage."""
+    if settings.execution_mode != "live":
+        raise ExecutionModeConfigurationError(
+            "ZEROCOST_CACHE_ENABLED and ZEROCOST_CACHE_CONSENT apply only to "
+            "ZEROCOST_EXECUTION_MODE=live; MOCK, REPLAY and RECORD never cache"
+        )
+    if not (settings.cache_enabled and settings.cache_consent):
+        raise ExecutionModeConfigurationError(
+            "the exact cache requires both ZEROCOST_CACHE_ENABLED=true and "
+            "ZEROCOST_CACHE_CONSENT=true"
+        )
+    if not settings.storage_enabled:
+        raise ExecutionModeConfigurationError(
+            "the exact cache requires protected storage (ZEROCOST_STORAGE_ENABLED=true)"
+        )
+    if not settings.live_inference_enabled:
+        raise ExecutionModeConfigurationError(
+            "the exact cache serves LIVE aliases and requires ZEROCOST_LIVE_INFERENCE_ENABLED"
+        )
+    if settings.paid_fallback_enabled:
+        raise ExecutionModeConfigurationError(
+            "the exact cache requires the zero-cost policy; paid fallback is never allowed"
+        )
 
 
 def require_live_dispatch(settings, alias=None) -> None:

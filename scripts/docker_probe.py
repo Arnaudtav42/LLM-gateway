@@ -451,6 +451,113 @@ def record_replay():
     )
 
 
+def exact_cache():
+    """M07.4: LIVE exact cache miss and hit, then the storage CLI lists and deletes.
+
+    On tmpfs with a separate quota database, like ``record_replay``. Synthetic key,
+    bearer, registry and fake provider only; the CLI runs as a child process configured
+    through its environment.
+    """
+    import subprocess
+
+    from pydantic import SecretStr
+
+    from zerocost_gateway.core.service import CompletionService
+    from zerocost_gateway.domain.contracts import CompletionRequest
+    from zerocost_gateway.providers.fake import FakeProvider
+    from zerocost_gateway.settings import Settings
+    from zerocost_gateway.storage.config import open_protected_store
+    from zerocost_gateway.storage.crypto import generate_master_key
+
+    marker, bearer = "SYNTHETIC-DOCKER-CACHED-TEXT", "synthetic-cache-key"
+    key = generate_master_key()  # throw-away; passed only to the child's environment
+    settings = Settings(
+        _env_file=None,
+        execution_mode="live",
+        live_inference_enabled=True,
+        cache_enabled=True,
+        cache_consent=True,
+        gateway_api_key=SecretStr(bearer),
+        storage_enabled=True,
+        storage_database="/tmp/zcgw-cache/protected.sqlite3",
+        storage_key=SecretStr(key),
+        quota_database="/tmp/zcgw-cache-quotas.sqlite3",
+    )
+    fake = FakeProvider(marker)
+    instance = CompletionService(
+        settings,
+        None,
+        lambda _: "synthetic-provider-credential",
+        synthetic_registry(),
+        lambda target, model: fake,
+        store=open_protected_store(settings),
+    )
+    principal = instance.storage_principal(bearer)
+    request = CompletionRequest(
+        model=ALIAS, messages=[{"role": "user", "content": "synthetic cache"}], max_tokens=4
+    )
+
+    def ask():
+        headers = {}
+        response = asyncio.run(
+            instance.complete(request, storage_principal=principal, response_headers=headers)
+        )
+        return response, headers
+
+    _, miss = ask()
+    if fake.calls != 1 or miss != {"X-ZeroCost-Cache": "miss", "X-ZeroCost-Cache-Write": "stored"}:
+        fail("the first cached request was not a stored miss")
+    hit, headers = ask()
+    if (
+        fake.calls != 1
+        or headers != {"X-ZeroCost-Cache": "hit"}
+        or hit["usage"] is not None
+        or hit["system_fingerprint"] != "zerocost-cache-v1"
+        or hit["choices"][0]["message"]["content"] != marker
+    ):
+        fail("the identical request was not served from the cache")
+    with sqlite3.connect(settings.quota_database) as db:
+        if db.execute("SELECT count(*) FROM reservations").fetchone()[0] != 1:
+            fail("a cache hit created a reservation")
+    with open(settings.storage_database, "rb") as handle:
+        if marker.encode() in handle.read():
+            fail("cached text is stored in plaintext")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "ZEROCOST_STORAGE_ENABLED": "true",
+        "ZEROCOST_STORAGE_DATABASE": settings.storage_database,
+        "ZEROCOST_STORAGE_KEY": key,
+        "ZEROCOST_QUOTA_DATABASE": settings.quota_database,
+        "ZEROCOST_GATEWAY_API_KEY": bearer,
+    }
+
+    def admin(*argv):
+        result = subprocess.run(
+            [sys.executable, "-m", "zerocost_gateway.storage.admin", *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if result.returncode != 0 or marker in result.stdout:
+            fail("storage admin " + argv[0])
+        return json.loads(result.stdout)
+
+    listing = admin("list", "--category", "exact_cache")
+    if listing["count"] != 1:
+        fail("storage admin did not list exactly one cache entry")
+    entry = listing["entries"][0]["entry_id"]
+    admin("delete", "--category", "exact_cache", "--entry-id", entry)
+    _, again = ask()
+    if fake.calls != 2 or again.get("X-ZeroCost-Cache") != "miss":
+        fail("a deleted cache entry was still served")
+    print(
+        "exact_cache: miss stored, identical request hit with usage=null and no new provider "
+        "call or reservation; CLI listed metadata only and deleted the entry; lookup missed"
+    )
+
+
 def complete(instance):
     from zerocost_gateway.domain.contracts import CompletionRequest
 
@@ -548,9 +655,14 @@ if __name__ == "__main__":
         storage()
     elif command == "record_replay":
         record_replay()
+    elif command == "exact_cache":
+        exact_cache()
     elif command == "reserve":
         reserve()
     elif command == "verify" and len(sys.argv) == 3:
         verify(sys.argv[2])
     else:
-        fail("usage: runtime <key> | mock <key> | storage | record_replay | reserve | verify <id>")
+        fail(
+            "usage: runtime <key> | mock <key> | storage | record_replay | exact_cache"
+            " | reserve | verify <id>"
+        )

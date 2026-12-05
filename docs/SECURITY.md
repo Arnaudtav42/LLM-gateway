@@ -123,5 +123,31 @@ RECORD persists eligible live completions; REPLAY serves them offline. Design an
 - No atomicity between the quota database and the protected store: a crash after a provider completion leaves correct accounting without a recording.
 - Across separate gateway processes, two identical RECORD requests can both dispatch; one recording is kept and both executions are accounted.
 - The identity binds the requested alias, not the registry target: re-pointing an alias does not invalidate its recordings until they expire.
-- No per-recording deletion tool exists yet; replacing a recording requires expiry or a deliberate removal of the store.
+- Replacing an unexpired recording: delete that single entry with the M07.4 storage CLI (`delete --category recording --entry-id …`) or wait for expiry. Deleting the whole protected database is not recommended.
 - All clients sharing the gateway key are one principal. Rotating the gateway key makes earlier recordings unreachable (not deleted).
+
+## M07.4 exact cache and storage administration threat model
+
+The opt-in LIVE exact cache reuses earlier eligible completions; the local storage CLI administers protected entries. Design and contracts: [ARCHITECTURE](ARCHITECTURE.md#m074-exact-cache-live-opt-in) and [administration](ARCHITECTURE.md#protected-storage-administration-m074). The M07.2 and M07.3 controls and limitations apply unchanged.
+
+| Threat | Control |
+| --- | --- |
+| Cache enabled by accident or by a client | Disabled by default; needs `ZEROCOST_CACHE_ENABLED` and `ZEROCOST_CACHE_CONSENT`, LIVE mode, live inference, protected storage and no paid fallback, all checked at startup. MOCK, REPLAY and RECORD refuse cache settings. No request field or header affects it. |
+| Serving a completion the caller may no longer use | Before every lookup: live dispatch guard, target and model authorization, zero-cost and billing policy, pricing and evidence validity and expiry, capability and request limits, verified quota scopes and enabled limits. On failure there is no lookup; the normal LIVE path returns its usual error. |
+| Serving a response from another target or configuration | The keyed identity covers the requested and selected aliases and the effective target identity (bound-dispatch fingerprint, adapter, provider request controls). The stored alias must equal the authorized candidate. Unclassified registry, request or message fields fail closed (503 `cache_unavailable`). |
+| Cross-principal disclosure | Principal derived after authentication; lookups are principal-filtered; another principal's entry is an ordinary miss. CLI listing, deletion and purge are restricted to the configured principal. |
+| Hidden dispatch after a cache failure | Integrity, key, substitution and alias failures return 500 `cache_integrity`; storage failures before dispatch return 503 `cache_unavailable`; neither dispatches. Only "not found" and "expired" go live. |
+| Double spending or misreported consumption | A hit makes no reservation, credential lookup, provider call, retry, cooldown or statistics change, and reports `usage: null`. Concurrent misses each dispatch and are each accounted (documented). A write failure after completion returns the live response and never retries. |
+| Quota or cooldown bypass | A hit reuses an already accounted completion and does not dispatch; exhausted quota and cooldowns still block every new dispatch. This is an intended, documented difference between reuse and dispatch eligibility. |
+| Persisting sensitive or unsafe output | Same narrow scope as RECORD; only text and finish reason are stored; no prompt, usage, tool call, provider metadata or Gemini state. Native Gemini targets are never cached. |
+| Destructive administration | Deletes rows only (never files); `delete` needs an explicit category and random entry id; `purge` is a dry run unless `--confirm` repeats the category; `cleanup` touches only expired entries. No secret in argv; the CLI never creates a store, needs the valid master key, and loads no provider, quota or network code. Errors are fixed codes. |
+
+**Known limitations (no stronger claims are made):**
+
+- **Stochastic reuse:** a hit returns one earlier sample; with non-zero temperature a fresh call could differ. There is no per-request opt-out in v0.1.0.
+- **Quota semantics:** a hit is served while quota is exhausted or a cooldown is active. Provider-side quotas are not consumed by hits, but the local ledger does not count served hits either.
+- Cached text is sensitive; encryption protects it at rest against theft of the database alone, not against a compromised gateway, the storage key holder or the operator.
+- No atomicity between the quota database and the protected store; no single-flight; no distributed lock. Concurrent identical misses each dispatch.
+- The store-wide `cleanup` affects expired entries of every principal; `stats` reports store-wide aggregates (counts, bytes), not per-principal ones.
+- The CLI uses the operator's master key and gateway key from the environment: whoever runs it can administer that principal (and, holding the master key, could derive any principal). It is a local operator tool, not an authorization boundary against the operator.
+- Deleting rows does not guarantee secure erasure (M07.2 limitation).

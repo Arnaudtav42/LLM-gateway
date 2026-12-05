@@ -27,6 +27,8 @@ from zerocost_gateway.domain.contracts import (
     is_reserved_mock_alias,
 )
 from zerocost_gateway.domain.errors import (
+    CacheIntegrityError,
+    CacheUnavailableError,
     GatewayError,
     InvalidRequestError,
     InvalidReservationError,
@@ -93,7 +95,8 @@ class CompletionService:
         store=None,
     ):
         self.settings, self.provider, self.resolver = settings, provider, resolver
-        # M07.3: the protected store, opened at startup only in RECORD and REPLAY.
+        # The protected store: opened at startup only in RECORD and REPLAY (M07.3) and in
+        # LIVE with the opt-in exact cache (M07.4).
         self.store = store
         self._recording_lock = threading.Lock()
         self._recording_inflight = set()
@@ -232,7 +235,7 @@ class CompletionService:
         storage_principal=None,
         response_headers=None,
     ) -> dict:
-        """``response_headers``, if given, receives the sanitized RECORD outcome headers."""
+        """``response_headers``, if given, receives the sanitized RECORD or cache outcome."""
         request_id, started = uuid.uuid4().hex, time.monotonic()
         outcome = "success"
         try:
@@ -248,6 +251,16 @@ class CompletionService:
                 # Synthetic-only namespace: unknown to LIVE, never routed or dispatched.
                 raise ModelNotFoundError()
             require_live_dispatch(self.settings, request.model)
+            if self.settings.execution_mode == "live" and self.settings.cache_enabled:
+                return await self._cached_complete(
+                    request,
+                    owner_attested_local,
+                    request_id,
+                    stream_sink,
+                    client_identity,
+                    storage_principal,
+                    response_headers,
+                )
             recording = None
             if self.settings.execution_mode == "record":
                 # Scope, consent, storage and duplicates are checked before any dispatch.
@@ -339,6 +352,277 @@ class CompletionService:
             authorize,
         )
         return self.model.public_model_id, result
+
+    # --- M07.4 exact cache (LIVE only) ---------------------------------------------
+
+    async def _cached_complete(
+        self,
+        request,
+        owner_attested_local,
+        request_id,
+        stream_sink,
+        client_identity,
+        principal,
+        response_headers,
+    ):
+        """Exact cache around the unchanged LIVE pipeline.
+
+        Hit: only after the current authorization of the alias and target; no reservation,
+        credential, upstream call, retry, cooldown or routing-statistics change. Miss: the
+        normal LIVE pipeline, then a store only of an eligible, COMMITTED result. Lookup
+        failures other than "not found" or "expired" fail closed with no dispatch.
+        """
+        from zerocost_gateway.core import cache
+
+        def emit(values):
+            if response_headers is not None:
+                response_headers.update(values)
+
+        async def live():
+            return await self._live_complete(
+                request, owner_attested_local, request_id, stream_sink, client_identity
+            )
+
+        reason = "request_ineligible" if stream_sink is not None else None
+        if reason is None:
+            reason = cache.cache_bypass_reason(request)  # fails closed on contract drift
+        if reason is None:
+            if self.store is None or principal is None:
+                raise CacheUnavailableError()
+            candidates = await asyncio.to_thread(
+                self._cache_candidates, request, owner_attested_local, request_id
+            )
+            keyed = await asyncio.to_thread(self._cache_keys, request, principal, candidates)
+            if keyed is None:
+                reason = "request_ineligible"
+        if reason is not None:
+            alias, result = await live()
+            emit({cache.CACHE_HEADER: cache.BYPASS, cache.CACHE_REASON_HEADER: reason})
+            return self._response(alias, result)
+        hit = await asyncio.to_thread(self._cache_lookup, request, principal, keyed)
+        if hit is not None:
+            emit({cache.CACHE_HEADER: cache.HIT})
+            return hit
+        writable = await asyncio.to_thread(self._cache_writable)
+        alias, result = await live()
+        response = self._response(alias, result)
+        outcome = await asyncio.to_thread(
+            self._cache_store, request, principal, alias, result, writable
+        )
+        emit({cache.CACHE_HEADER: cache.MISS, **outcome})
+        return response
+
+    def _authorize_cached_target(self, request, target, manager, owner_attested_local):
+        """The current LIVE authorization of one physical alias, without a reservation.
+
+        Same checks as before a dispatch (zero-cost policy, pricing and billing evidence,
+        alias and target authorization, capabilities, request bounds, quota policy
+        configuration) except quota availability and cooldowns, which govern dispatch and
+        not the reuse of an already accounted completion. No secret is resolved.
+        """
+        require_live_dispatch(self.settings, request.model)
+        if self.registry is None:
+            enforce(
+                self.settings,
+                self.model,
+                self.target,
+                request,
+                owner_attested_local=owner_attested_local,
+            )
+        else:
+            require_live_dispatch(self.settings, target.public_model_alias)
+            enforce_registry(
+                self.settings,
+                self.registry,
+                target,
+                request,
+                owner_attested_local=owner_attested_local,
+            )
+        enforce_capabilities(self.settings, self.registry, target, request, manager.estimator)
+        scopes, verified = target_scopes(self.registry, target, self.settings)
+        manager.policies(scopes, verified)
+
+    def _cache_candidates(self, request, owner_attested_local, request_id):
+        """Authorized ``(physical alias, target)`` pairs that may serve a hit, in order.
+
+        Physical and legacy aliases: the alias itself. Virtual aliases: the normal routing
+        selection first (eligible candidates in ranked order), then candidates excluded
+        only for quota exhaustion or cooldown, in configured order. Any authorization
+        failure yields no candidate: the normal LIVE path then raises its usual error.
+        """
+        from zerocost_gateway.core.cache import target_cacheable
+
+        registry = self.registry
+        try:
+            manager = self._get_quota_manager()
+            if registry is None:
+                if not self.model.public_model_id or request.model != self.model.public_model_id:
+                    return []
+                self._authorize_cached_target(request, self.target, manager, owner_attested_local)
+                return [(self.model.public_model_id, self.target)]
+            virtuals = registry.config.virtual_models
+            virtual = next((v for v in virtuals if v.id == request.model), None)
+            if virtual is None:
+                target = registry.resolve_public_model(request.model)
+                self._authorize_cached_target(request, target, manager, owner_attested_local)
+                return [(request.model, target)] if target_cacheable(registry, target) else []
+            if not virtual.enabled:
+                return []
+            planner = RoutingPlanner(self.settings, registry, manager, self.routing_stats)
+            decision = planner.evaluate(
+                virtual, request, request_id, owner_attested_local=owner_attested_local
+            )
+        except GatewayError:
+            return []
+        ordered = [item.candidate for item in decision.ordered_candidates]
+        ordered += [
+            item.candidate
+            for item in decision.evaluations
+            if item.exclusion_reasons == ("quota_exhausted",)
+        ]
+        candidates = []
+        for candidate in ordered:
+            physical = request.model_copy(update={"model": candidate.public_alias})
+            try:
+                target = registry.resolve_public_model(candidate.public_alias)
+                if target.id != candidate.target_id or not target_cacheable(registry, target):
+                    continue
+                self._authorize_cached_target(physical, target, manager, owner_attested_local)
+            except GatewayError:
+                continue
+            candidates.append((candidate.public_alias, target))
+        return candidates
+
+    def _cache_fingerprint(self, request, principal, alias, target):
+        from zerocost_gateway.core.cache import (
+            CACHE_CATEGORY,
+            canonical_cache_document,
+            target_identity,
+        )
+
+        identity = target_identity(self.settings, self.registry, target)
+        document = canonical_cache_document(request, alias, identity)
+        return self.store.keys.fingerprint(principal, CACHE_CATEGORY, document)
+
+    def _cache_keys(self, request, principal, candidates):
+        """Keyed fingerprints for every candidate, or ``None`` if the request is unkeyable."""
+        from zerocost_gateway.storage.errors import StorageError, StorageFormatError
+
+        try:
+            return [
+                (alias, target, self._cache_fingerprint(request, principal, alias, target))
+                for alias, target in candidates
+            ]
+        except (RecordingUnsupportedError, StorageFormatError):
+            return None  # e.g. a canonical document above the fingerprint input bound
+        except StorageError:
+            raise CacheUnavailableError() from None
+
+    def _cache_lookup(self, request, principal, keyed):
+        from zerocost_gateway.core.cache import CACHE_CATEGORY, CACHE_FINGERPRINT
+        from zerocost_gateway.storage.errors import (
+            StorageEntryExpired,
+            StorageEntryNotFound,
+            StorageError,
+            StorageFormatError,
+            StorageIntegrityError,
+            StorageKeyError,
+            StorageUnavailableError,
+        )
+
+        for alias, _target, fingerprint in keyed:
+            try:
+                stored_alias, payload = self.store.get(principal, CACHE_CATEGORY, fingerprint)
+            except (StorageEntryNotFound, StorageEntryExpired):
+                continue  # an ordinary miss or expiry: try the next candidate, then go live
+            except (StorageIntegrityError, StorageFormatError, StorageKeyError):
+                raise CacheIntegrityError() from None
+            except StorageUnavailableError as exc:
+                if exc.reason == "database_substituted":
+                    raise CacheIntegrityError() from None
+                raise CacheUnavailableError() from None
+            except StorageError:
+                raise CacheUnavailableError() from None
+            # The authenticated alias must be the authorized candidate it was keyed for.
+            if (
+                stored_alias != alias
+                or payload.finish_reason != "stop"
+                or not payload.content
+                or payload.usage is not None
+            ):
+                raise CacheIntegrityError()
+            result = CompletionResult(
+                f"chatcmpl-cache-{uuid.uuid4().hex}",
+                int(time.time()),
+                payload.content,
+                "stop",
+                None,
+            )
+            try:
+                self._post_check(request, result, None)  # the request's response contract
+            except ProviderResponseError:
+                raise CacheIntegrityError() from None
+            response = self._response(alias, result)
+            response["system_fingerprint"] = CACHE_FINGERPRINT
+            return response
+        return None
+
+    def _cache_writable(self) -> bool:
+        """Whether one more maximal entry fits the budget; checked before the dispatch."""
+        from zerocost_gateway.core.recording import ENVELOPE_OVERHEAD_BYTES
+        from zerocost_gateway.storage.errors import StorageError
+
+        try:
+            needed = self.settings.storage_max_entry_bytes + ENVELOPE_OVERHEAD_BYTES
+            return self.store.available_bytes() >= needed
+        except StorageError:
+            raise CacheUnavailableError() from None
+
+    def _cache_store(self, request, principal, alias, result, writable) -> dict:
+        """Store an eligible, COMMITTED live result; never raises, never re-dispatches."""
+        from zerocost_gateway.core.cache import (
+            CACHE_CATEGORY,
+            CACHE_REASON_HEADER,
+            CACHE_WRITE_HEADER,
+            NOT_STORED,
+            STORED,
+            target_cacheable,
+        )
+        from zerocost_gateway.core.recording import ineligibility
+        from zerocost_gateway.storage.errors import (
+            StorageBudgetExhausted,
+            StorageConflictError,
+            StoragePayloadTooLarge,
+        )
+        from zerocost_gateway.storage.payload import StoredCompletion
+
+        reason = ineligibility(result)
+        try:
+            if reason is None:
+                target = self.target if self.registry is None else None
+                if self.registry is not None:
+                    target = self.registry.resolve_public_model(alias)
+                    if not target_cacheable(self.registry, target):
+                        reason = "target_ineligible"
+            if reason is None and not writable:
+                reason = "storage_budget_exhausted"
+            if reason is None:
+                fingerprint = self._cache_fingerprint(request, principal, alias, target)
+                # Text and finish reason only: no usage, provider metadata or identifiers.
+                payload = StoredCompletion(content=result.content, finish_reason="stop")
+                self.store.put(principal, CACHE_CATEGORY, fingerprint, alias, payload)
+        except StorageConflictError:
+            reason = "cache_entry_exists"  # a concurrent miss stored it first; kept as is
+        except StoragePayloadTooLarge:
+            reason = "payload_too_large"
+        except StorageBudgetExhausted:
+            reason = "storage_budget_exhausted"
+        except Exception:
+            reason = "storage_unavailable"
+        if reason is None:
+            return {CACHE_WRITE_HEADER: STORED}
+        diagnostics.warning(json.dumps({"event": "cache_not_stored", "reason": reason}))
+        return {CACHE_WRITE_HEADER: NOT_STORED, CACHE_REASON_HEADER: reason}
 
     # --- M07.3 RECORD and REPLAY ---------------------------------------------------
 
@@ -1080,9 +1364,10 @@ def build_service(settings: Settings) -> CompletionService:
 
     validate_storage_settings(settings)
     store = None
-    if settings.execution_mode in {"record", "replay"}:
-        # M07.3: open (or create) the protected store now, so a missing, wrong or unsafe
-        # key, path or database fails at startup. LIVE never opens it, even if enabled.
+    if settings.execution_mode in {"record", "replay"} or settings.cache_enabled:
+        # M07.3/M07.4: open (or create) the protected store now, so a missing, wrong or
+        # unsafe key, path or database fails at startup. LIVE opens it only for the
+        # opt-in exact cache (validated above as LIVE-only).
         from zerocost_gateway.storage.config import open_protected_store
 
         store = open_protected_store(settings)

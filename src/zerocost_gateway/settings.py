@@ -77,3 +77,7 @@ class Settings(BaseSettings):
     # M07.3 REPLAY: explicit offline authorization of public aliases (requested and
     # response aliases), independent of live evidence. Refused outside replay mode.
     replay_aliases: tuple[ReplayAlias, ...] = Field(default=(), max_length=64)
+    # M07.4 exact cache: opt-in, LIVE mode only. Both switches are required; refused in
+    # every other mode and without protected storage. Never granted by a request.
+    cache_enabled: bool = False
+    cache_consent: bool = False

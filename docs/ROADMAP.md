@@ -79,13 +79,13 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 
 ## M07 - Cache, Record, Replay & Mock
 
-- **Status:** IN_PROGRESS
+- **Status:** VALIDATED (owner decision, 2026-12-05) within the documented offline integration scope. No real provider inference was performed in M07; real-provider RECORD and CACHE are not validated.
 - **Objective:** Enable deterministic offline workflows.
 - **Scope:** Exact cache, opt-in recording, offline replay and mock.
 - **Dependencies:** M06
 - **Deliverables:** Execution mode implementations and privacy controls.
 - **Acceptance criteria:** Offline modes never access network or silently go live; missing replay errors.
-- **Release scope (architectural decision, 2026-12-04):** MOCK, fully offline; REPLAY, from trusted recordings only; RECORD, an authorized LIVE request with controlled persistence; LIVE, unchanged from M06. An exact cache is a later opt-in. Deferred: semantic cache, stream replay, and recording or caching of tool calls.
+- **Release scope (architectural decision, 2026-12-04):** MOCK, fully offline; REPLAY, from trusted recordings only; RECORD, an authorized LIVE request with controlled persistence; LIVE, unchanged from M06 apart from the opt-in exact cache (M07.4). Deferred: semantic cache, stream replay, and recording or caching of tool calls.
 - **Storage decisions for later sub-milestones (recorded, not implemented):** a dedicated SQLite database separate from quota accounting; authenticated encryption with explicit key management; no plaintext prompt persistence; no Gemini thought-signature persistence; identities bound to the gateway principal, with no cross-principal sharing; cache TTL 1 hour; recording retention 7 days; storage budget 100 MiB; persistent recording disabled by default.
 - **M07.1 (Execution Modes & Deterministic Mock): VALIDATED (owner decision, 2026-12-04; owner-operated offline OpenAI SDK and LangChain smoke tests passed).** MOCK is the default and fully synthetic, with eight fixed scenario aliases. REPLAY and RECORD refuse every request with `execution_mode_unavailable`. LIVE is unchanged. Contradictory offline configurations are refused at startup. Offline tests and the Docker validation (network disabled) pass. See [M07_1_VALIDATION_REPORT](milestones/M07_1_VALIDATION_REPORT.md).
 - **M07.2 (Protected Storage): VALIDATED (owner decision, 2026-12-04, within the documented local trusted-host threat model; owner-operated macOS storage smoke passed).**
@@ -99,7 +99,12 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
   - REPLAY: exact principal-bound recordings, fully offline, for operator-authorized aliases; `usage: null` and `X-ZeroCost-Synthetic: replay`.
   - Offline verified only (synthetic data, mocked upstream); owner-operated offline smoke passed. No live recording was performed.
   - See [M07_3_VALIDATION_REPORT](milestones/M07_3_VALIDATION_REPORT.md).
-- **Sub-milestone order (approved by the owner, 2026-12-04):** M07.1 Execution Modes & Deterministic Mock; M07.2 Protected Storage; M07.3 Record & Replay; M07.4 Exact Cache. M07.3 is VALIDATED (offline integration); M07.4 is authorized (2026-12-04) and in progress.
+- **M07.4 (Exact Cache & Protected Storage Administration): VALIDATED (offline integration; owner decision, 2026-12-05). Real-provider CACHE is not validated.** Accepted limitations: stochastic reuse, no per-request opt-out, hits outside provider quota accounting, fail-closed 503 on storage unavailability, concurrent misses may both dispatch, no cross-process single-flight ([M07_4_VALIDATION_REPORT §17](milestones/M07_4_VALIDATION_REPORT.md)).
+  - LIVE-only opt-in exact cache (`ZEROCOST_CACHE_ENABLED` and `ZEROCOST_CACHE_CONSENT`, protected storage). Every hit is re-authorized first, and makes no reservation or provider call. Misses run the unchanged LIVE pipeline and store only eligible `COMMITTED` results.
+  - Local storage CLI (`python -m zerocost_gateway.storage.admin`): stats, metadata-only listing, per-entry deletion, expired cleanup, confirmed purge.
+  - Offline verified only (synthetic data, mocked upstream); owner-operated offline smoke passed. No live cache use was performed.
+  - See [M07_4_VALIDATION_REPORT](milestones/M07_4_VALIDATION_REPORT.md).
+- **Sub-milestone order (approved by the owner, 2026-12-04):** M07.1 Execution Modes & Deterministic Mock; M07.2 Protected Storage; M07.3 Record & Replay; M07.4 Exact Cache. All four are VALIDATED (offline integration); M07 is VALIDATED (2026-12-05).
 - **Accepted M07.1 behaviours (owner review, 2026-12-04):**
   - Offline modes strictly refuse stale live environment settings at startup.
   - MOCK runs through the separate `uvicorn zerocost_gateway.main:app` launcher.
@@ -107,7 +112,8 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 
 ## M08 - Observability & Reliability
 
-- **Status:** TODO
+- **Status:** IN_PROGRESS (baseline: the consolidated M07 commit on `main`; branch `m08-observability`).
+- **Sub-milestones (owner decision, 2026-12-05):** M08.1 Observability & Metrics (authorized); M08.2 Persistent Audit History; M08.3 Operator Diagnostics; M08.4 Reliability & Fault Injection. Each needs explicit owner authorization. M08.2 must preserve sanitized quota history, including `UNKNOWN` reservations, beyond the operational quota retention window.
 - **Objective:** Make service behavior observable and robust.
 - **Scope:** Sanitized structured logs, metrics, timeouts and reliability. Backlog (owner decision, 2026-12-04): a separate, privacy-conscious audit history of reservations and a configurable retention policy for the operational quota database, which today prunes finalized rows after the longest window.
 - **Dependencies:** M07

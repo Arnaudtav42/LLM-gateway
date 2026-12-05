@@ -7,7 +7,9 @@
 #   blocked egress, absence of optional example dependencies, the default
 #   MOCK execution mode over HTTP (M07.1: deterministic synthetic responses,
 #   no quota database), the M07.2 protected storage primitives on tmpfs
-#   with a synthetic key, one bound quota reservation through the real
+#   with a synthetic key, M07.3 RECORD then offline REPLAY, the M07.4 LIVE
+#   exact cache (miss, hit, CLI list and delete) on tmpfs with a fake
+#   provider, one bound quota reservation through the real
 #   completion service (injected fake provider, explicit in-process LIVE
 #   settings), and persistence after the container is replaced.
 #
@@ -62,16 +64,16 @@ command -v docker >/dev/null 2>&1 || fail "docker CLI not found"
 docker info >/dev/null 2>&1 || fail "Docker daemon unavailable"
 [ -f "$PROBE" ] || fail "missing $PROBE"
 
-log "1/10 docker compose config"
+log "1/11 docker compose config"
 docker compose config --quiet || fail "compose configuration invalid"
 
-log "2/10 build production image $IMAGE"
+log "2/11 build production image $IMAGE"
 IMAGE_BUILT=1
 docker build --label "$LABEL" -t "$IMAGE" . || fail "image build failed"
 [ "$(docker image inspect -f '{{.Config.User}}' "$IMAGE")" = "gateway" ] \
     || fail "image does not declare the non-root gateway user"
 
-log "3/10 create isolated volume $VOLUME"
+log "3/11 create isolated volume $VOLUME"
 docker volume create --label "$LABEL" "$VOLUME" >/dev/null
 VOLUME_CREATED=1
 
@@ -102,28 +104,31 @@ probe() {
 }
 
 FIRST="${RUN_ID}-first"
-log "4/10 start first container (no network, read-only root, no capabilities)"
+log "4/11 start first container (no network, read-only root, no capabilities)"
 start "$FIRST"
 
-log "5/10 runtime, endpoint and authentication checks"
+log "5/11 runtime, endpoint and authentication checks"
 probe "$FIRST" runtime "$GATEWAY_KEY" || fail "runtime checks"
 
-log "6/10 default MOCK mode over HTTP (offline, synthetic gateway key only)"
+log "6/11 default MOCK mode over HTTP (offline, synthetic gateway key only)"
 probe "$FIRST" mock "$GATEWAY_KEY" || fail "mock checks"
 
-log "7/10 protected storage primitives (M07.2; tmpfs, synthetic key)"
+log "7/11 protected storage primitives (M07.2; tmpfs, synthetic key)"
 probe "$FIRST" storage || fail "protected storage checks"
 
-log "8/10 RECORD then offline REPLAY (M07.3; tmpfs, fake provider, synthetic key)"
+log "8/11 RECORD then offline REPLAY (M07.3; tmpfs, fake provider, synthetic key)"
 probe "$FIRST" record_replay || fail "record and replay checks"
 
-log "9/10 bound reservation through the completion service (synthetic, fake provider)"
+log "9/11 LIVE exact cache and storage CLI (M07.4; tmpfs, fake provider, synthetic key)"
+probe "$FIRST" exact_cache || fail "exact cache checks"
+
+log "10/11 bound reservation through the completion service (synthetic, fake provider)"
 OUTPUT="$(probe "$FIRST" reserve)" || fail "reservation check"
 printf '%s\n' "$OUTPUT" | grep -v '^RESERVATION_ID='
 RESERVATION_ID="$(printf '%s\n' "$OUTPUT" | sed -n 's/^RESERVATION_ID=\([0-9a-f]\{32\}\)$/\1/p')"
 [ -n "$RESERVATION_ID" ] || fail "no reservation identifier returned"
 
-log "10/10 replace container and verify persistence"
+log "11/11 replace container and verify persistence"
 docker rm -f "$FIRST" >/dev/null
 SECOND="${RUN_ID}-second"
 start "$SECOND"

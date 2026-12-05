@@ -171,6 +171,10 @@ class StorageKeys:
         digest = hmac.digest(self._fingerprint[category], message, "sha256")
         return Fingerprint(category, digest, self.key_id)
 
+    def check_principal(self, principal) -> None:
+        """Refuse anything but a principal derived under this master key."""
+        self._check_principal(principal)
+
     def _check_principal(self, principal):
         if not isinstance(principal, Principal) or len(principal.digest) != 32:
             raise StorageFormatError("principal")

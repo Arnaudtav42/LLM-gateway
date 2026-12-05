@@ -95,7 +95,7 @@ Scenario aliases: `mock-text`, `mock-agent`, `mock-json`, `mock-rate-limit`, `mo
 
 ### Protected storage foundation (M07.2)
 
-`src/zerocost_gateway/storage/` contains encrypted, principal-bound storage primitives. It is **disabled by default**; since M07.3 only RECORD and REPLAY use it, and the exact cache is not available yet. Generate a synthetic or test key with `python -m zerocost_gateway.storage.keygen`, and store real keys like credentials, outside the repository. See [ARCHITECTURE](docs/ARCHITECTURE.md#m072-protected-storage-foundation) and [SECURITY](docs/SECURITY.md#m072-protected-storage-threat-model).
+`src/zerocost_gateway/storage/` contains encrypted, principal-bound storage primitives. It is **disabled by default**; RECORD and REPLAY (M07.3) and the opt-in LIVE exact cache (M07.4) use it. Generate a synthetic or test key with `python -m zerocost_gateway.storage.keygen`, and store real keys like credentials, outside the repository. See [ARCHITECTURE](docs/ARCHITECTURE.md#m072-protected-storage-foundation) and [SECURITY](docs/SECURITY.md#m072-protected-storage-threat-model).
 
 ### Record and offline replay (M07.3)
 
@@ -108,6 +108,18 @@ env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/record_replay_offline.
 ```
 
 See [ARCHITECTURE](docs/ARCHITECTURE.md#m073-secure-record-and-offline-replay) and [SECURITY](docs/SECURITY.md#m073-record-and-replay-threat-model).
+
+### Exact cache and storage administration (M07.4)
+
+In LIVE mode, `ZEROCOST_CACHE_ENABLED=true` with `ZEROCOST_CACHE_CONSENT=true` and protected storage enables an exact completion cache. It covers non-streaming text and validated JSON without tools. Every hit is re-authorized against the current zero-cost policy and evidence. A hit makes no provider call and no quota reservation, and it reports `usage: null` with `X-ZeroCost-Cache: hit`. A hit reuses one earlier sampled answer: do not enable the cache when every call needs fresh sampling. The cache is refused in MOCK, REPLAY and RECORD.
+
+`python -m zerocost_gateway.storage.admin {stats,list,delete,cleanup,purge}` administers protected entries locally. It shows metadata only and is limited to the principal of `ZEROCOST_GATEWAY_API_KEY`. Keys come from the environment. It deletes single entries, never files. Offline demonstration (synthetic, in-process):
+
+```sh
+env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/exact_cache_offline.py
+```
+
+See [ARCHITECTURE](docs/ARCHITECTURE.md#m074-exact-cache-live-opt-in) and [SECURITY](docs/SECURITY.md#m074-exact-cache-and-storage-administration-threat-model).
 
 `sh scripts/validate_docker.sh` reproducibly validates the image offline with synthetic data ([details](docs/TESTING.md#m06-v-operational-validation)). Tests block socket connections and DNS and use injected fake providers or HTTP mock transports; they require no credentials. Compose binds localhost only. Building requires the base images and locked packages. The gateway image runs as a non-root user.
 

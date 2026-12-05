@@ -136,9 +136,10 @@ def create_app(
             or not hmac.compare_digest(supplied.encode(), expected.encode())
         ):
             raise AuthenticationError()
-        if settings.execution_mode in {"record", "replay"}:
-            # M07.3: the stable storage principal, derived only here, after authentication,
-            # from the verified bearer (never from bodies, prompts or other headers).
+        if settings.execution_mode in {"record", "replay"} or settings.cache_enabled:
+            # M07.3/M07.4: the stable storage principal, derived only here, after
+            # authentication, from the verified bearer (never from bodies, prompts or
+            # other headers).
             request.state.storage_principal = app.state.service.storage_principal(supplied)
         return app.state.service.client_identity(supplied)
 
@@ -221,7 +222,7 @@ def create_app(
             storage_principal=getattr(request.state, "storage_principal", None),
             response_headers=outcome_headers,
         )
-        response.headers.update(outcome_headers)  # RECORD outcome only; sanitized values
+        response.headers.update(outcome_headers)  # RECORD or cache outcome; sanitized values
         return result
 
     return app

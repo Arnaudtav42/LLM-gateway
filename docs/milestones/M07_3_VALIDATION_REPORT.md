@@ -96,6 +96,7 @@ The mode remains trusted configuration: a mode header is ignored, and an `execut
 - **Same request in flight in this process:** 409 `recording_in_progress` before dispatch (two concurrent requests gave one dispatch in tests).
 - **Across processes:** both may dispatch. The first commit wins; the other returns its live completion with `not_recorded` / `recording_exists`, and both executions are accounted.
 - **Replacement:** an expired recording is replaced by the next RECORD. There is **no per-recording deletion tool** yet: replacing an unexpired recording means waiting for expiry or deliberately removing the store while the gateway is stopped.
+  - *Correction (M07.4, 2026-12-04):* removing the whole store is no longer the recommended path. The M07.4 storage CLI deletes a single recording by entry id and category (`python -m zerocost_gateway.storage.admin delete --category recording --entry-id <id>`). The duplicate policy above is unchanged. See [M07_4_VALIDATION_REPORT](M07_4_VALIDATION_REPORT.md).
 
 ## 10. Storage failure behaviour
 
@@ -177,7 +178,7 @@ verify: reservation persisted across replacement; persisted usage enforced the s
 2. **Sensitive content:** recorded completion text is sensitive. Encryption protects only against theft of the database alone. No redaction is applied or claimed.
 3. **No cross-database atomicity:** there is a failure window between the accounted completion and the storage commit.
 4. **Cross-process duplicates:** two processes can both dispatch the same RECORD request; one recording is kept and both executions are accounted. The in-process guard does not cover this.
-5. **No per-recording deletion tool:** replacement needs expiry or a deliberate removal of the store.
+5. **No per-recording deletion tool:** replacement needs expiry or a deliberate removal of the store. *(Superseded in M07.4: per-entry deletion through the storage CLI; whole-store removal is no longer recommended.)*
 6. **Identity does not cover the registry:** the identity binds the requested alias, not the target or registry revision.
 7. **One trust domain:** one gateway key is one principal, and gateway key rotation orphans recordings until they expire.
 8. **Replay ids and timestamps are fresh:** the original completion id and time are not preserved.

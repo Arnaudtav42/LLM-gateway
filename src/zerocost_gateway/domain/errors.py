@@ -311,3 +311,25 @@ class RecordingIntegrityError(GatewayError):
 class StorageServiceUnavailableError(GatewayError):
     status, code, message = 503, "storage_unavailable", "Protected storage is unavailable."
     error_type = "server_error"
+
+
+# --- M07.4 exact cache -----------------------------------------------------------------
+# Raised before any dispatch: a cache failure never triggers a hidden upstream call.
+
+
+class CacheUnavailableError(GatewayError):
+    """The cache could not be consulted safely (storage or identity contract): not dispatched."""
+
+    status, code, message = 503, "cache_unavailable", "The completion cache is unavailable."
+    error_type = "server_error"
+
+
+class CacheIntegrityError(GatewayError):
+    """A cache entry failed authentication, binding, format or response validation."""
+
+    status, code, message = (
+        500,
+        "cache_integrity",
+        "A cached completion failed integrity verification.",
+    )
+    error_type = "server_error"

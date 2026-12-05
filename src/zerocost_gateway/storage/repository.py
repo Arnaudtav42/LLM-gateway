@@ -22,6 +22,10 @@ the global logical budget, and inserts the row. Nothing is written unless it com
 
 The logical budget counts the stored nonce, ciphertext and tag bytes. The physical file,
 WAL, freelist and filesystem overhead are larger and are not bounded by it.
+
+Administration (M07.4): ``list_entries``, ``delete_entry`` and ``purge`` are scoped to one
+principal and read metadata only (never ciphertext or fingerprints). They delete rows, never
+files. ``create=False`` opens an existing store only and never creates one.
 """
 
 import hmac
@@ -62,6 +66,8 @@ APPLICATION_ID = 0x5A435053
 # SP 800-38D allows for random nonces. This bounds the collision probability (about
 # n**2 / 2**97, so about 2**-35 at 2**31); it is not a uniqueness guarantee.
 MAX_ENCRYPTIONS_PER_KEY = 2**31
+MAX_LIST_ENTRIES = 500
+ENTRY_ID_CHARS = frozenset("0123456789abcdef")
 ALIAS_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 
 SCHEMA = (
@@ -113,12 +119,14 @@ class ProtectedStore:
         quota_database=None,
         clock=_now,
         timeout=3.0,
+        create=True,
     ):
         if not isinstance(keys, StorageKeys):
             raise StorageUnavailableError()
         self.keys, self.clock, self.timeout = keys, clock, timeout
         self.ttl = {"exact_cache": cache_ttl_seconds, "recording": recording_retention_seconds}
         self.max_entry_bytes, self.budget_bytes = max_entry_bytes, budget_bytes
+        self.create = create
         self.path = files.prepare(str(path), quota_database=quota_database)
         self.database_id = None
         self._initialize()
@@ -145,6 +153,8 @@ class ProtectedStore:
                     raise StorageUnavailableError("foreign_database")
                 if version > SCHEMA_VERSION:
                     raise StorageUnavailableError("unsupported_schema")
+                if version == 0 and not self.create:
+                    raise StorageUnavailableError("database")  # open-only: never create
                 if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                     if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
                         raise StorageUnavailableError("database")
@@ -399,6 +409,98 @@ class ProtectedStore:
         now = self.clock()
         return self._transaction(
             lambda conn: conn.execute("DELETE FROM entries WHERE expires <= ?", (now,)).rowcount,
+            write=True,
+        )
+
+    # --- administration (M07.4) -------------------------------------------------------
+
+    @staticmethod
+    def _check_category(category):
+        if category not in CATEGORIES:
+            raise StorageFormatError("category")
+
+    @staticmethod
+    def _check_entry_id(entry_id):
+        if (
+            not isinstance(entry_id, str)
+            or len(entry_id) != 32
+            or not set(entry_id) <= (ENTRY_ID_CHARS)
+        ):
+            raise StorageFormatError("entry_id")
+
+    def list_entries(self, principal: Principal, *, category=None, limit=50) -> list[dict]:
+        """Metadata of this principal's entries, newest first, at most ``limit``.
+
+        Never returns ciphertext, plaintext, fingerprints or principals. The alias is the
+        stored response alias.
+        """
+        self.keys.check_principal(principal)
+        if category is not None:
+            self._check_category(category)
+        if type(limit) is not int or not 1 <= limit <= MAX_LIST_ENTRIES:
+            raise StorageFormatError("unspecified")
+        now = self.clock()
+        query = "SELECT id, category, alias, created, expires, size FROM entries WHERE principal=?"
+        values = [principal.digest]
+        if category is not None:
+            query += " AND category=?"
+            values.append(category)
+        query += " ORDER BY created DESC, id LIMIT ?"
+        values.append(limit)
+        rows = self._transaction(lambda conn: conn.execute(query, values).fetchall(), write=False)
+        return [
+            {
+                "entry_id": ident,
+                "category": kind,
+                "alias": alias,
+                "created": created,
+                "expires": expires,
+                "expired": now >= expires,
+                "size_bytes": size,
+            }
+            for ident, kind, alias, created, expires, size in rows
+        ]
+
+    def delete_entry(self, principal: Principal, category: str, entry_id: str) -> None:
+        """Delete one entry of this principal by its random identifier and category.
+
+        Another principal's entry, a wrong category and a missing entry all raise the same
+        ``StorageEntryNotFound``, so nothing is disclosed about other principals.
+        """
+        self.keys.check_principal(principal)
+        self._check_category(category)
+        self._check_entry_id(entry_id)
+        deleted = self._transaction(
+            lambda conn: (
+                conn.execute(
+                    "DELETE FROM entries WHERE id=? AND principal=? AND category=?",
+                    (entry_id, principal.digest, category),
+                ).rowcount
+            ),
+            write=True,
+        )
+        if deleted != 1:
+            raise StorageEntryNotFound()
+
+    def purge(self, principal: Principal, category: str, *, confirm: bool = False) -> int:
+        """Count (default) or delete every entry of this principal in one category."""
+        self.keys.check_principal(principal)
+        self._check_category(category)
+        if not confirm:
+            return self._transaction(
+                lambda conn: conn.execute(
+                    "SELECT count(*) FROM entries WHERE principal=? AND category=?",
+                    (principal.digest, category),
+                ).fetchone()[0],
+                write=False,
+            )
+        return self._transaction(
+            lambda conn: (
+                conn.execute(
+                    "DELETE FROM entries WHERE principal=? AND category=?",
+                    (principal.digest, category),
+                ).rowcount
+            ),
             write=True,
         )
 
