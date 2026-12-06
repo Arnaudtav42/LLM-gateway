@@ -131,11 +131,11 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 ## M09 - Release Candidate & Security Audit
 
 - **Status:** IN_PROGRESS (authorized 2026-12-05; baseline: the consolidated M08 commit on `main`; branch `m09-release-audit`).
-- **Sub-milestones:** M09.1 Final Security & Dependency Audit (authorized 2026-12-05); M09.2 and later need explicit owner authorization.
+- **Sub-milestones:** M09.1 Final Security & Dependency Audit (authorized 2026-12-05): **VALIDATED — CONDITIONAL GO** (owner, 2026-12-06, for release-candidate preparation, not publication; [report](milestones/M09_1_VALIDATION_REPORT.md)); no unresolved applicable CRITICAL or HIGH finding; author e-mail decision pending. Approved for M09.2 (owner, 2026-12-06): base-image digest pinning, removal of the unused base-image pip, Debian and third-party licence notices, release-image rescan. M09.2 and later need explicit owner authorization.
 - **Accepted M08 limitations (owner, 2026-12-05):** single machine with a local filesystem; physical disk failure and power loss NOT_VERIFIED; best-effort metrics; real-provider RECORD and CACHE validation deferred; host clock rollback can temporarily refuse work (repeated corrections may prolong refusals); permanent audit coverage markers consume capacity; manual UNKNOWN slot recovery requires operator confirmation of provider-side termination.
 - **Objective:** Prepare a reviewed release candidate.
 - **Scope:** Security audit, documentation, packaging and opt-in smoke procedures.
-- **Outstanding audit requirements (recorded at the M07.2 review, 2026-12-04):**
+- **Outstanding audit requirements (recorded at the M07.2 review, 2026-12-04; all addressed by M09.1, validated 2026-12-06):**
   - run a Python dependency audit (for example `pip-audit` against the locked requirements), which was not available during M07.2;
   - scan the rebuilt production image (OS packages and Python wheels); the Debian findings were not re-scanned after `cryptography` was added;
   - review advisories for the OpenSSL bundled in the `cryptography` wheels (4.1.1 at M07.2) separately from the system OpenSSL used by Python's `ssl` (3.5.9 locally);

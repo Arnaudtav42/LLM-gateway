@@ -124,6 +124,13 @@ class QuotaRepository:
         try:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             with self.initialization_lock(), closing(self._connect()) as conn:
+                # M09.1: refuse an unsupported (future) schema before any persistent
+                # change: switching to WAL rewrites the database header, so the version
+                # is read first (and read again inside the write transaction below).
+                if conn.execute("PRAGMA user_version").fetchone()[0] not in range(
+                    outbox.AUDIT_SCHEMA_VERSION + 1
+                ):
+                    raise QuotaPersistenceError()
                 if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                     if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
                         raise QuotaPersistenceError()

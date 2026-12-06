@@ -1,5 +1,27 @@
 # Dependency security review — 2026-12-01
 
+## M09.1 final dependency and container audit — 2026-12-05
+
+Evidence and commands: [M09.1 report](milestones/M09_1_VALIDATION_REPORT.md) (§14–§16). Summary:
+
+- **Python, lock file:** `pip-audit` 2.10.1 (isolated temporary venv) with both the PyPI JSON and OSV services, `--no-deps` on pinned sets derived from `uv.lock`, re-run 2026-12-06T05:51Z with extras followed (runtime 70 including `h2`, `hpack` and `hyperframe` from `litellm`'s `httpx[http2]`, dev 6, examples 14): **no known vulnerability**. The first pass wrongly called those three packages unused. `uv lock --check` (uv 0.9.26) passed. The image venv equals the runtime set minus two platform-marker packages.
+- **Python, installed:** the same tool against `.venv-local` (89 distributions; identical versions to the lock, two Windows/emscripten-only lock entries not installed): **no known vulnerability**.
+- **Container:** Trivy 0.77.0. Final scan: DB updated 2026-12-06 01:12:45 UTC (forced fresh download), offline, 2026-12-06T05:48Z, of a `docker save` archive of the current tree. Before M09.1: Debian `openssl`/`libssl3t64` 3.5.9 had fixable advisories. The Dockerfile now pins `libssl3t64`, `openssl` and `openssl-provider-legacy` `3.5.10-1~deb13u1`. After:
+  - OS packages: 0 CRITICAL, 47 HIGH, 62 MEDIUM, 72 LOW, 12 UNKNOWN, none with a Debian fixed version. The Debian tracker marks the HIGH ones `<no-dsa>` (Perl `<postponed>`).
+  - The 47 HIGH findings are 11 advisories. Each one has a disposition in the M09.1 report §16 (unfixed; not applicable, demonstrably unreachable or mitigated; none reachable from the gateway runtime).
+  - Python packages: the base image's own `pip` 25.0.1 has 5 MEDIUM and 1 LOW findings **with** upstream fixes. It sits outside the application venv and is unused; its removal is approved for M09.2.
+
+  This is not a claim of zero vulnerabilities.
+- **Bundled OpenSSL:** `cryptography` 51.0.1 bundles OpenSSL 4.1.1, the fixed release for every OpenSSL advisory of 10, 17 and 24 November 2026 (all rated Low by the OpenSSL project). No `cryptography` advisory matched.
+- **Licences:** checked against metadata and the licence files (M09.1 report §18). Every dependency is permissive except:
+  - `certifi` (MPL-2.0, runtime);
+  - `tqdm` (MPL-2.0 AND MIT, runtime);
+  - `orjson` (MPL-2.0 AND (Apache-2.0 OR MIT); examples only, not in the image).
+
+  `tokenizers` (Apache-2.0) ships no licence file; its text must be added to the release notice bundle (M09.2). Not a legal opinion.
+
+These results are point-in-time database lookups, not a native-code or malware audit.
+
 ## M07.2 dependency addition — 2026-12-04
 
 - **Added:** `cryptography>=51.0.1,<52`, locked at 51.0.1, with its dependencies `cffi` 2.1.1 and `pycparser` 3.12. It is the maintained Python Cryptographic Authority library, which M07.2 uses for AES-256-GCM, HKDF-SHA256 and HMAC. No other locked package changed.

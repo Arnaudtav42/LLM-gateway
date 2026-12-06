@@ -13,6 +13,7 @@ from zerocost_gateway.domain.errors import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
+from zerocost_gateway.providers.bounded import BoundedTransport, ResponseRefused
 from zerocost_gateway.providers.litellm_adapter import ResponseShapeError, normalize_response
 from zerocost_gateway.providers.rate_limits import openrouter_cooldown
 
@@ -88,8 +89,10 @@ class HTTPProvider:
                 body["reasoning"] = {"exclude": True}
         try:
             async with httpx.AsyncClient(
-                transport=self.transport
-                or httpx.AsyncHTTPTransport(retries=0, trust_env=False, verify=True),
+                transport=BoundedTransport(
+                    self.transport
+                    or httpx.AsyncHTTPTransport(retries=0, trust_env=False, verify=True)
+                ),
                 trust_env=False,
                 follow_redirects=False,
                 verify=True,
@@ -100,6 +103,8 @@ class HTTPProvider:
                     headers={"Authorization": f"Bearer {credential}"},
                     json=body,
                 )
+        except ResponseRefused as refused:
+            raise ProviderResponseError(refused.reason) from None
         except httpx.TimeoutException:
             raise ProviderTimeoutError() from None
         except httpx.HTTPError:

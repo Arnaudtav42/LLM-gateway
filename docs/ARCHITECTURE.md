@@ -281,7 +281,7 @@ It has no field for tool calls, provider metadata, Gemini thought signatures, cr
 | `store_meta` (STRICT, one row) | `database_id` (16 random bytes), `key_id`, `key_verifier` (32-byte HMAC) |
 | `key_usage` (STRICT) | `key_id`, `encryptions` (persistent per-database encryption counter) |
 
-- **Plaintext columns:** aliases, timestamps, categories and key identifiers are stored in plaintext and authenticated. `size` is plaintext but **not** authenticated: it is accounting data for the logical budget, recomputed from nonce and ciphertext lengths on insert, and never used to read or decrypt. Someone with write access could change it to distort the budget, not the content.
+- **Plaintext columns:** aliases, timestamps, categories and key identifiers are stored in plaintext and authenticated. `size` is plaintext but **not** authenticated: it is written on insert from the nonce and ciphertext lengths and never used to read or decrypt. Since M09.1 it is not read for accounting either: the budget, `stats`, `available_bytes` and `list_entries` derive the logical size in SQL from `length(nonce) + length(ciphertext)`, so an altered `size` cannot distort the budget (the column is kept for format compatibility).
 - **Initialization:** creating the schema, the key binding and setting `application_id` and `user_version` happen in one transaction.
 - **Refused databases:** a foreign database (for example a quota database), a newer schema, the unreleased v1 development schema (no key binding), a missing binding or a failed `quick_check` is refused, never reset or migrated.
 

@@ -76,6 +76,10 @@ MAX_ENCRYPTIONS_PER_KEY = 2**31
 MAX_LIST_ENTRIES = 500
 ENTRY_ID_CHARS = frozenset("0123456789abcdef")
 ALIAS_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+# M09.1: the logical size is always derived from the stored blobs, never read from the
+# unauthenticated ``size`` column (still written, for format compatibility): a row whose
+# ``size`` was understated by direct database modification cannot bypass the budget.
+STORED_BYTES = "length(nonce) + length(ciphertext)"
 
 SCHEMA = (
     """CREATE TABLE entries (
@@ -342,7 +346,9 @@ class ProtectedStore:
                 (principal.digest, category, fingerprint.digest),
             ).fetchone():
                 raise StorageConflictError()
-            used = conn.execute("SELECT coalesce(sum(size), 0) FROM entries").fetchone()[0]
+            used = conn.execute(f"SELECT coalesce(sum({STORED_BYTES}), 0) FROM entries").fetchone()[
+                0
+            ]
             if used + size > self.budget_bytes:
                 raise StorageBudgetExhausted()
             conn.execute(
@@ -430,7 +436,7 @@ class ProtectedStore:
         now = self.clock()
         used = self._transaction(
             lambda conn: conn.execute(
-                "SELECT coalesce(sum(size), 0) FROM entries WHERE expires > ?", (now,)
+                f"SELECT coalesce(sum({STORED_BYTES}), 0) FROM entries WHERE expires > ?", (now,)
             ).fetchone()[0],
             write=False,
         )
@@ -484,7 +490,10 @@ class ProtectedStore:
         if type(limit) is not int or not 1 <= limit <= MAX_LIST_ENTRIES:
             raise StorageFormatError("unspecified")
         now = self.clock()
-        query = "SELECT id, category, alias, created, expires, size FROM entries WHERE principal=?"
+        query = (
+            f"SELECT id, category, alias, created, expires, {STORED_BYTES} FROM entries"
+            " WHERE principal=?"
+        )
         values = [principal.digest]
         if category is not None:
             query += " AND category=?"
@@ -555,7 +564,8 @@ class ProtectedStore:
         def read(conn):
             counts = dict(conn.execute("SELECT category, count(*) FROM entries GROUP BY category"))
             used, expired = conn.execute(
-                "SELECT coalesce(sum(size), 0), coalesce(sum(expires <= ?), 0) FROM entries",
+                f"SELECT coalesce(sum({STORED_BYTES}), 0), coalesce(sum(expires <= ?), 0)"
+                " FROM entries",
                 (now,),
             ).fetchone()
             row = conn.execute(

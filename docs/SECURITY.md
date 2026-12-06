@@ -98,7 +98,7 @@ M07.2 adds storage primitives only. Nothing records, replays or caches requests,
 - Permission checks reduce accidental exposure. They assume a trusted operating-system account and trusted parent directories, and they are not race-free (check, then open). They cannot stop root or other processes running as the same user, and non-POSIX platforms are refused.
 - The encryption counter lives in the database. A restored backup or a second copy of the same database file resets or forks it; see [ARCHITECTURE](ARCHITECTURE.md#encryption-lifetime-and-random-nonces).
 - Changing the gateway key gives clients a new principal with no access to the old entries. Changing the storage key makes the database refuse to open until the original key is restored. Key rotation is not implemented.
-- The `size` column is accounting data and is not authenticated; altering it can distort the logical budget, not the stored content. Expiry trusts the system clock.
+- The `size` column is not authenticated. Since M09.1 the logical budget is derived from the stored blob lengths, so altering `size` no longer distorts it; someone with write access can still delete or add rows, lower the encryption counter, or fill the disk (trusted-host assumption). Expiry trusts the system clock.
 - The `cryptography` wheels bundle their own OpenSSL (4.1.1 in the locked 51.0.1 wheels), separate from the reviewed system OpenSSL 3.5.9. See [DEPENDENCY_SECURITY_REVIEW](DEPENDENCY_SECURITY_REVIEW.md).
 
 ## M07.3 record and replay threat model
@@ -230,3 +230,21 @@ Design: [ARCHITECTURE](ARCHITECTURE.md#m082-durable-quota-audit-history).
   - host clock steps cause brief fail-closed refusals;
   - locks are single-host;
   - physical disk failure (full, I/O error, power loss) is NOT_VERIFIED. If the ledger cannot write, reconciliation is not guaranteed, and the gateway refuses rather than pretend.
+
+## M09.1 security audit: corrections and stated limits
+
+Full findings, scanner evidence and the risk register: [M09.1 report](milestones/M09_1_VALIDATION_REPORT.md). Earlier sections of this document describe each milestone as it was delivered; where an older sentence (for example the M01 "No quota counters or concurrency control exist") conflicts with a later section, the later section applies.
+
+- **Not a prompt-injection defence.** The gateway forwards prompts, tool definitions, tool results and model output; it does not detect, filter or neutralize prompt injection, jailbreaks or malicious instructions in any of them. Model output (text, tool calls, JSON) is untrusted data for the client. The gateway never executes tools; agents and applications must validate tool arguments and authorize side effects themselves.
+- **Bounded upstream bodies (M09.1-F03, F18).** Non-streaming Groq, Gemini (OpenAI-compatible and native) and OpenRouter responses are read through `providers/bounded.py`, which:
+  - sends `Accept-Encoding: identity`;
+  - refuses any other `Content-Encoding` before reading, so nothing is decompressed;
+  - refuses a declared `Content-Length` above 1 MiB;
+  - stops reading once 1 MiB of raw bytes has been received, error statuses included.
+
+  A refusal is a generic `provider_response` error (local reasons `response_too_large`, `unsupported_content_encoding`), accounted as UNKNOWN with no retry or fallback. Whether real providers honour `identity` on non-streaming calls is NOT_VERIFIED: one that compressed anyway would fail closed. The streaming adapter reads raw bytes and never decompresses.
+- **Unsupported ledger schemas are refused before any change (M09.1-F01).** The quota ledger checks `user_version` before switching to WAL, so a future-schema file keeps its exact bytes, journal mode included. The `.init.lock` file next to it is still created.
+- **Storage budget ignores `size` (M09.1-F02).** See the M07.2 limitation above.
+- **Container.** `compose.yaml` now runs with a read-only root filesystem, a `/tmp` tmpfs, no capabilities and `no-new-privileges`, as `scripts/validate_docker.sh` already did. The Debian base image ships SUID tools (`mount`, `su`, `passwd`...) and has unfixed util-linux, SQLite and other advisories (per-advisory dispositions: M09.1 report §16). These restrictions keep the gateway user from gaining privileges through them. A deployment that does not use compose must apply the same flags. The base images are pinned by tag, not by digest (digest pinning approved for M09.2).
+- **Ledger identity and substitution (M09.1-F15, deferred).** The quota ledger has no file identity marker. Anyone able to replace or edit it can roll consumption back (an older copy), substitute another ledger or an empty file, or plant triggers that run with SQLite's default `trusted_schema`. Owner-only permissions and the trusted single-host model are the only protections. A new identity mechanism would need a format change and is deferred.
+- **System OpenSSL.** The image pins Debian `3.5.10-1~deb13u1` (fixes the November 2026 OpenSSL advisories, including CVE-2026-35190, a TLS 1.3 key-share out-of-bounds read reachable before certificate verification). Any other Python used to run the gateway must link OpenSSL 3.5.10 (or 4.0.4 / 4.1.1) or later.

@@ -5,6 +5,16 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - quota-data:/app/data
+    # M09.1: the same restrictions scripts/validate_docker.sh runs the image under. The
+    # image ships Debian SUID tools (mount, su, passwd...): no-new-privileges and no
+    # capabilities keep them from granting privileges to the gateway user.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   quota-data:

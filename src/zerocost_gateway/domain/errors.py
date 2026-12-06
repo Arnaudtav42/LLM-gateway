@@ -102,6 +102,8 @@ class ProviderResponseError(GatewayError):
             "post_check_tool_calls",
             "post_check_json_output",
             "post_check_continuation",
+            "response_too_large",
+            "unsupported_content_encoding",
         }
     )
 

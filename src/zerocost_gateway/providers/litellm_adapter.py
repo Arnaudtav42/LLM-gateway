@@ -22,6 +22,7 @@ from zerocost_gateway.domain.errors import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
+from zerocost_gateway.providers.bounded import BoundedTransport, ResponseRefused
 from zerocost_gateway.providers.groq_reasoning import groq_reasoning_controls
 from zerocost_gateway.providers.rate_limits import groq_cooldown
 
@@ -123,6 +124,10 @@ class LiteLLMProvider:
                 except httpx.TimeoutException:
                     self.timed_out = True
                     raise
+                except ResponseRefused as refused:
+                    self.malformed = True
+                    self.malformed_reason = (refused.reason, None)
+                    raise ValueError("Upstream response refused") from None
                 self.cooldown = groq_cooldown(response.headers)
                 retry_after = response.headers.get("retry-after", "")
                 if response.status_code == 429 and retry_after.isascii() and retry_after.isdigit():
@@ -201,7 +206,10 @@ class LiteLLMProvider:
         handler = None
         try:
             async with httpx.AsyncClient(
-                transport=self.transport,
+                transport=BoundedTransport(
+                    self.transport
+                    or httpx.AsyncHTTPTransport(retries=0, trust_env=False, verify=True)
+                ),
                 trust_env=False,
                 follow_redirects=False,
                 verify=True,
@@ -213,7 +221,8 @@ class LiteLLMProvider:
         except Exception as exc:
             if handler is not None and handler.malformed:
                 reason, detail = handler.malformed_reason or ("unspecified", None)
-                raise ProviderResponseError(reason, 200, detail) from None
+                status = None if reason in ResponseRefused.REASONS else 200
+                raise ProviderResponseError(reason, status, detail) from None
             if handler is not None and handler.timed_out:
                 raise ProviderTimeoutError() from None
             if isinstance(exc, litellm.AuthenticationError):
