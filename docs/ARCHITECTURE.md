@@ -1,5 +1,41 @@
 # Architecture
 
+## v0.1.0 implemented component map (M09.2)
+
+This diagram shows only what v0.1.0 implements, with the module that implements each box. The sections after it record the milestone history and part of the target design (for example Cloudflare and hot reload), which v0.1.0 does **not** implement.
+
+```mermaid
+flowchart TD
+  Client["OpenAI-compatible client<br/>(SDK, LangChain, curl)"] --> API["HTTP API: bearer authentication, request limits<br/>main.py"]
+  API --> Service["Completion orchestration<br/>core/service.py"]
+  Service -->|"MOCK (default)"| Mock["Deterministic synthetic engine<br/>core/mock.py"]
+  Service -->|REPLAY| Replay["Offline replay of recordings<br/>core/recording.py"]
+  Service -->|"LIVE / RECORD"| Cache{"Exact cache<br/>(LIVE only, opt-in)<br/>core/cache.py"}
+  Cache -->|"hit, re-authorized"| Service
+  Cache -->|miss or disabled| Routing["Physical alias or virtual-model routing<br/>routing/"]
+  Routing --> Guard["Zero-cost guard and dispatch authorization<br/>security/"]
+  Guard --> Ledger[("Quota ledger: bound reservations<br/>quotas/ (SQLite, authoritative)")]
+  Ledger --> Adapter["Provider adapter: LiteLLM or httpx<br/>providers/"]
+  Adapter --> Bounded["Bounded transport: identity encoding, 1 MiB cap<br/>providers/bounded.py"]
+  Bounded --> Remote["Authorized free-tier API<br/>(Groq, Gemini, OpenRouter)"]
+  Adapter -->|"usage reconciliation"| Ledger
+  Credentials["Credential references<br/>credentials/, security/credentials.py"] --> Adapter
+  Replay --> Store[("Protected store: encrypted, principal-bound<br/>storage/ (SQLite)")]
+  Cache --> Store
+  Service -->|"RECORD: eligible results"| Store
+  Ledger -. "same transaction outbox" .-> Audit[("Quota audit history<br/>audit/ (opt-in, observational)")]
+  Service -. "fixed-label counters" .-> Metrics["Process-local metrics<br/>observability/ (observational)"]
+```
+
+Reading the diagram:
+
+- **Authoritative state:** the quota ledger is the only accounting authority. Every provider attempt holds a reservation bound to its dispatch, which is reconciled afterwards; an ambiguous outcome stays charged as `UNKNOWN`.
+- **Observational state:** metrics and the audit history never decide anything. A metrics or audit failure never causes a retry, a fallback or an accounting change. An audit backlog refuses only *new* reservations (`audit_backpressure`).
+- **Offline modes:** MOCK and REPLAY never reach the guard, the ledger, the adapters or the network. MOCK is the default.
+- **Tools:** the gateway never executes tools. Tool calls are returned to the client, which runs them locally.
+- **Operator CLIs:** `doctor`, `quotas.admin`, `storage.admin` and `audit.admin` work directly on the local databases. They are not part of the request path.
+- **Not in v0.1.0:** Cloudflare, hot reload, external telemetry and paid fallback.
+
 ## Current implementation and target
 
 The modular monolith implements authenticated completions, a provider registry, scoped SQLite quota accounting, bounded routing and per-attempt security enforcement. M06 adds offline-verified agent paths for explicitly configured compatible Groq and OpenRouter models and text streaming for all three adapters. Owner-reported live evidence (M06-V, 2026-12-04) covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); other paths, including Gemini and OpenRouter streaming and OpenRouter tools, remain live-unverified or deferred. M07.1 implements execution-mode selection and the deterministic offline MOCK engine (see [M07.1 execution modes](#m071-execution-modes-and-deterministic-mock)); M07.2 the protected storage; M07.3 RECORD and offline REPLAY (see [M07.3](#m073-secure-record-and-offline-replay)). Cloudflare and the exact cache remain planned. Model eligibility, pricing, availability and account limits require current verification before live use. The diagrams and domain descriptions below include target design; milestone updates distinguish implemented behavior.

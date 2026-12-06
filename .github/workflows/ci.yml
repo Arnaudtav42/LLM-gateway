@@ -1,21 +1,51 @@
+# Offline checks only: no secrets, no live inference, no publishing (M09.2).
+# Third-party actions are pinned by full commit SHA (resolved 2026-12-06 from the
+# GitHub API); the comment names the release tag. Update procedure: CONTRIBUTING.md.
 name: CI
 on:
   push:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.9.26"
-      - uses: actions/setup-python@v5
+          enable-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: uv sync --locked --all-groups
-      - run: uv run --locked ruff check .
-      - run: uv run --locked ruff format --check .
-      - run: uv run --locked pytest -v
+      - name: Lock file is current
+        run: uv lock --check
+      - name: Install locked environment
+        run: uv sync --locked --all-groups
+      - name: Ruff lint
+        run: uv run --locked ruff check .
+      - name: Ruff format
+        run: uv run --locked ruff format --check .
+      - name: Tests (offline; sockets and DNS are blocked by the test suite)
+        timeout-minutes: 10
+        run: uv run --locked pytest -q
+  docker:
+    # Builds the image and runs the offline, synthetic container validation
+    # (scripts/validate_docker.sh): no provider keys, containers run without network.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compose configuration
+        run: docker compose config --quiet
+      - name: Offline container validation
+        run: sh scripts/validate_docker.sh

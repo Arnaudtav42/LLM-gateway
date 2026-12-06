@@ -7,6 +7,7 @@ database, a temporary protected store and an in-process counting provider (or an
 
 import asyncio
 import base64
+import copy
 import json
 import sqlite3
 import time
@@ -762,16 +763,24 @@ def test_cache_and_recording_namespaces_are_separate(verified_settings, base):
     assert response.json()["choices"][0]["message"]["content"] == ANSWER
 
 
-def test_native_gemini_targets_are_never_cacheable(registry_data):
-    for model in registry_data["models"]:
-        if model["id"] == "m-model":
-            model["gemini_signature_policy"] = "required"
-    try:
-        registry = configure(registry_data)
-    except Exception:
-        pytest.skip("this synthetic registry refuses the policy value")
-    assert not target_cacheable(registry, registry.resolve_public_model("smoke-gemini"))
-    assert target_cacheable(registry, registry.resolve_public_model("smoke-groq"))
+@pytest.mark.parametrize("policy", ["required", "optional"])
+def test_native_gemini_targets_are_never_cacheable(registry_data, policy):
+    # M09.2 (F16): deterministic. The synthetic registry must accept the policy; a
+    # refusal fails the test instead of skipping it.
+    control = configure(copy.deepcopy(registry_data))
+    gemini = control.resolve_public_model("smoke-gemini")
+    assert gemini.provider_id == "gemini"
+    assert control.get_model(gemini.model_id).gemini_signature_policy is None
+    assert target_cacheable(control, gemini)
+
+    (model,) = [m for m in registry_data["models"] if m["provider_id"] == "gemini"]
+    model["gemini_signature_policy"] = policy
+    registry = configure(registry_data)
+    target = registry.resolve_public_model("smoke-gemini")
+    assert registry.get_model(target.model_id).gemini_signature_policy == policy
+    assert not target_cacheable(registry, target)
+    for alias in ("smoke-groq", "smoke-groq-2", "smoke-openrouter"):
+        assert target_cacheable(registry, registry.resolve_public_model(alias))
 
 
 # --- authorization before every hit -----------------------------------------------------

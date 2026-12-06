@@ -8,11 +8,13 @@ the synthetic gateway key.
 """
 
 import asyncio
+import glob
 import importlib.util
 import json
 import os
 import socket
 import sqlite3
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -282,7 +284,30 @@ def runtime(gateway_key):
     shipped = {path.name for path in distribution("zerocost-gateway").files or ()}
     if not {"LICENSE", "NOTICE"} <= shipped:
         fail("installed package does not include LICENSE and NOTICE")
-    print("runtime: uid=10001 health=200 version=200 auth-deny=401 egress=blocked license=shipped")
+    # M09.2 packaging: notices shipped, no pip anywhere, owner-only data directory.
+    for notice in (
+        "/app/LICENSE",
+        "/app/NOTICE",
+        "/app/licenses/THIRD_PARTY_NOTICES.txt",
+        "/app/licenses/DEBIAN_PACKAGES.tsv",
+        "/app/licenses/SOURCES.txt",
+    ):
+        if not os.path.isfile(notice) or os.path.getsize(notice) == 0:
+            fail(f"missing distribution notice {notice}")
+    leftovers = [
+        path
+        for root in ("/usr", "/app", "/opt")
+        for pattern in ("**/bin/pip*", "**/pip/__init__.py", "**/pip-*")
+        for path in glob.glob(f"{root}/{pattern}", recursive=True)
+    ]
+    if importlib.util.find_spec("pip") is not None or leftovers:
+        fail("pip is present in the runtime image")
+    if stat.S_IMODE(os.stat("/app/data").st_mode) & 0o077:
+        fail("/app/data is accessible to group or others")
+    print(
+        "runtime: uid=10001 health=200 version=200 auth-deny=401 egress=blocked license=shipped"
+        " notices=shipped pip=absent data=0700"
+    )
 
 
 def synthetic_registry():

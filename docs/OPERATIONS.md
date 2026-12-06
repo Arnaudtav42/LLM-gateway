@@ -251,3 +251,48 @@ The doctor reports each schema version. A newer schema is refused, never convert
   - After repair, restart, run the doctor, then recover orphans.
   - This was not tested against real disk failures.
 - **Single host:** do not share a ledger between machines or over a network filesystem. Locks are local.
+
+## 6. Updating container base images
+
+The `Dockerfile` pins both base images by multi-platform index digest, with the readable tag in a comment:
+
+| Stage | Tag | Index digest (resolved 2026-12-06) |
+| --- | --- | --- |
+| uv binary | `ghcr.io/astral-sh/uv:0.9.26` | `sha256:9a23023be68b2ed09750ae636228e903a54a05ea56ed03a934d00fe9fbeded4b` |
+| builder and runtime | `python:3.12-slim` | `sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016` |
+
+An index digest covers every platform the publisher builds (for example `linux/amd64` and `linux/arm64`); Docker selects the matching image. Only the build host's platform has been built and tested (see the latest milestone report).
+
+To update:
+
+1. Resolve the current index digest from the registry. This is read-only and needs no login:
+
+   ```sh
+   docker buildx imagetools inspect python:3.12-slim | sed -n '1,3p'
+   docker buildx imagetools inspect ghcr.io/astral-sh/uv:0.9.26 | sed -n '1,3p'
+   ```
+
+   The `Digest:` line must belong to the index (media type `application/vnd.oci.image.index.v1+json` or a Docker manifest list), not to one platform's manifest.
+2. Replace the digest after `@` in each `FROM` line and update the date in the comment. Keep the tag.
+3. Re-check the `apt-get install` pins in the runtime stage. Each pinned package (OpenSSL, libzstd, `login.defs`, `passwd`) must still be at or above its pinned version. A newer base may already contain the fix, so remove a pin only after checking that the base version is at least as new; never pin a lower version.
+4. Rebuild and validate: `sh scripts/validate_docker.sh`. This also checks that pip is absent, the licence notices are shipped and `/app/data` is mode 0700.
+5. Scan the new image with a current vulnerability database (for example Trivy), with no severity or ignore filters, and compare the result with the previous milestone report.
+6. Record the old and new digests, the scan results and any new pins in a report or `CHANGELOG.md`.
+
+## 7. Distribution notices in the container image
+
+`/app/licenses/` in the runtime image contains:
+
+- `THIRD_PARTY_NOTICES.txt`: generated at build time by `scripts/third_party_notices.py` from the exact installed Python environment. It holds each distribution's name, version, licence expression and bundled licence, notice and authors files, and the CPython licence. It also carries an attribution for the OpenSSL statically linked into `cryptography`. The script fails the build if a distribution ships no licence file and is not in its reviewed exception list (currently only `tokenizers`, Apache-2.0, whose wheel ships no licence file).
+- `DEBIAN_PACKAGES.tsv`: every installed Debian package with its version and source package. Each package's copyright file stays in `/usr/share/doc/<package>/copyright`.
+- `SOURCES.txt`: where the corresponding source code can be obtained.
+
+The project's own `LICENSE` and `NOTICE` are in `/app`. Before **distributing** a built image (pushing it to a registry, for example), read `SOURCES.txt`. Some Debian packages are GPL or LGPL licensed, and the source-availability obligations rest with whoever distributes the image.
+
+**v0.1.0 distribution scope.** v0.1.0 is distributed as **source code only**:
+
+- No prebuilt image, container-registry package or PyPI package is published.
+- No wheel or sdist is attached to the release.
+- Users build the image locally.
+
+The project has not decided how it would meet the GPL and LGPL source-availability obligation for the Debian packages in a prebuilt image. That decision **blocks any future prebuilt image distribution**. Deferring image publication avoids distributing those Debian binaries; it does not settle every licensing question. The repository's own `LICENSE` and `NOTICE`, and the licences of the dependencies named in `uv.lock`, still apply to the source distribution.

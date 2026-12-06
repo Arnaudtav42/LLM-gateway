@@ -88,7 +88,7 @@ Severity: CRITICAL / HIGH / MEDIUM / LOW / INFORMATIONAL. Every finding has an e
 | M09.1-F07 | LOW | confirmed vulnerability (unused component) | **DEFERRED to M09.2** (owner-approved: remove pip, rescan) |
 | M09.1-F08 | 47 HIGH advisories (scanner rating) | unfixed upstream | **per-advisory disposition in §16**: none reachable in the gateway runtime; monitored |
 | M09.1-F09 | LOW | potential weakness (publication) | **OWNER DECISION RECORDED**: refs kept; never `--mirror` or `--all` |
-| M09.1-F10 | INFORMATIONAL | publication privacy | **PENDING OWNER DECISION** |
+| M09.1-F10 | INFORMATIONAL | publication privacy | **RESOLVED** (2026-12-06): the earlier ACCEPTED_BY_OWNER was superseded by the owner's privacy decision; the author e-mail was replaced in all commits (M09.2 report section 24) |
 | M09.1-F11 | INFORMATIONAL | scanner false positive | **CLOSED** (synthetic key) |
 | M09.1-F12 | INFORMATIONAL | accepted limitation | **ACCEPTED** (documented) |
 | M09.1-F13 | LOW | owner environment | **PENDING OWNER ACTION** before future live use |
@@ -217,7 +217,8 @@ Severity: CRITICAL / HIGH / MEDIUM / LOW / INFORMATIONAL. Every finding has an e
 ### M09.1-F10: author e-mail in commit metadata
 
 - **Finding:** all 10 commits carry the owner's personal author address (redacted here).
-- **Disposition:** **pending owner decision** (publication privacy). No history rewrite and no commit change.
+- **Disposition:** **ACCEPTED_BY_OWNER** (2026-12-06, decision received during M09.2). The owner explicitly accepts public exposure of the existing author address. All commit identities and hashes are preserved; no history rewrite is required. No longer a publication blocker.
+- **Superseded (2026-12-06, owner decision during M09.2):** the owner chose to remove the personal address. An owner-authorized history rewrite replaced it with the GitHub no-reply address in all 11 commits, so every commit identifier cited in this report changed. See the [M09.2 report, section 24](M09_2_VALIDATION_REPORT.md#24-history-privacy-remediation-executed-owner-authorized-2026-12-06). **F10 is resolved.**
 
 ### M09.1-F11 to F14, F16, F17
 
@@ -501,7 +502,7 @@ Redistribution obligations (engineering summary, not legal advice):
 | CPython 3.12.16 advisories | M09.1 | latest 3.12 release; per-advisory applicability NOT_VERIFIED |
 | Tag-pinned bases, unused system pip, licence notice bundle | M09.1 | approved for M09.2 (F06, F07, §18) |
 | `refs/codex` tree refs | M09.1 | kept; never push with `--mirror` or `--all` (F09) |
-| Author e-mail in commits | M09.1 | pending owner decision (F10) |
+| Author e-mail in commits | M09.1 | resolved by the 2026-12-06 privacy rewrite (F10) |
 | Ledger identity, substitution and crafted files | M09.1 | deferred, documented (F15) |
 | Broad skip in one cache test | M09.1 | open (F16) |
 
@@ -519,7 +520,7 @@ No unresolved applicable CRITICAL or HIGH finding. Every requested scanner ran w
 
 Conditions:
 1. The owner reviews the M09.1 diff and the dispositions in §3 and §16.
-2. The owner decides on author e-mail exposure (F10). Publication never uses `--mirror` or `--all` (F09).
+2. Author e-mail exposure (F10) was accepted by the owner on 2026-12-06 (M09.2), then resolved the same day by the owner-authorized privacy rewrite. Publication never uses `--mirror` or `--all` (F09).
 3. The local interpreter links OpenSSL 3.5.10 or later before any future live use (F13). Until then, validation stays offline-only.
 4. M09.2 performs the approved packaging work (digest pinning, pip removal, licence notices including `tokenizers` and Debian) and rescans the release image.
 5. Live behaviour of the identity-only non-streaming bound stays NOT_VERIFIED until an owner-operated live check.
@@ -629,7 +630,7 @@ The owner validated M09.1 as **CONDITIONAL GO** for release-candidate preparatio
 - **Deferred and existing risks:**
   - The ledger identity mechanism is deferred (F15).
   - All M06–M08 residual risks remain.
-- **Pending owner decision:** author e-mail exposure (F10).
+- **Owner-accepted (2026-12-06, during M09.2):** author e-mail exposure (F10); no history rewrite. **Superseded the same day:** resolved by the owner-authorized privacy rewrite (M09.2 report section 24).
 - **Git constraints:** no history rewrite, no ref deletion, no audit image deletion.
 
 **Consolidation commit:** owner-authorized, local, on `m09-release-audit`, parent `4a0ad9c`. Its hash is recorded in the M09.2 report, because a commit cannot contain its own hash.

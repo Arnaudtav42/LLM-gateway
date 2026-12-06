@@ -1,59 +1,100 @@
 # ZeroCost LLM Gateway
 
-A self-hosted modular gateway for authorized free-tier remote LLM inference. It does not host models. M06 adds client-executed function tools, bounded structured output, OpenAI-compatible SSE and opt-in Gemini native tool continuation for explicitly asserted models (offline verified only). M05 consolidates zero-cost authorization and binds reservations to their intended dispatch. M04 adds deterministic virtual-model routing and explicitly constrained fallback. M03 adds persistent local quota accounting, atomic reservations and recovery. M02 adds a configuration-driven registry, target-bound credentials and Groq, Gemini and OpenRouter adapters to the OpenAI-compatible text API. No provider is enabled by default. M00–M05 are owner-validated within their offline scope. M06 and M06.1 are owner-VALIDATED within a scoped v0.1.0 capability matrix and M06.2 is VALIDATED (owner decision, 2026-12-04). The owner-operated live campaign did not meet its original zero-`UNKNOWN` criterion; the owner accepted the narrower scope. The [capability matrix](docs/milestones/M06_VALIDATION_REPORT.md) lists what passed live and what is deferred (see the [roadmap](docs/ROADMAP.md)). Provider compatibility beyond that matrix, exact usage reconciliation and zero cost are not guaranteed: free-tier eligibility and billing remain owner responsibilities.
+**Develop, test and run LLM-powered applications with explicit cost controls.**
 
-## Install and run
+ZeroCost LLM Gateway is a self-hosted, security-focused gateway that speaks the OpenAI chat-completions API and sends requests to free-tier LLM providers. It enforces transactional quotas, and it adds deterministic mock execution, encrypted recording and replay, and exact response caching.
 
-Install Python 3.12 and [uv](https://docs.astral.sh/uv/):
+> **Status: v0.1.0 release candidate, experimental.** This is a single-machine tool for developers who control their own provider accounts. It is not a production-certified security product, it cannot guarantee that a provider will never charge you, and it does not implement every OpenAI endpoint.
+>
+> **Distribution: source only.** v0.1.0 is published as source code in this repository. No prebuilt container image, container-registry package or PyPI package is published, and no wheel or sdist is attached to the release. Build and run everything from the source, including the Docker image.
+
+## Why
+
+Free-tier LLM APIs are useful for prototypes, agents and tests, but each one has its own limits, rules and billing conditions. Mistakes are easy to make: a retry loop, a misrouted fallback, a request sent to a paid model. This gateway puts one fail-closed checkpoint between your application and those providers:
+
+- **Requests are refused unless every check passes:** the target is authorized, the model is approved, and free-tier and billing evidence is current. There is never a fallback to a paid provider.
+- **Every provider attempt is charged against a local SQLite quota ledger before it is sent.** It is reconciled afterwards, and ambiguous outcomes stay conservatively charged.
+- **Your application can be developed and tested fully offline,** against a deterministic mock or exact replays of earlier responses.
+
+It is intended for individual developers and small teams who run the gateway on their own machine or a host they trust.
+
+## Main capabilities
+
+- **OpenAI-compatible API:** `/v1/chat/completions` and `/v1/models`, plus `/health`, `/version` and authenticated `/metrics`.
+- **Providers:** Groq (through LiteLLM), Gemini (native API) and OpenRouter, all configured from a registry with per-target credential references.
+- **Quotas:** multi-scope limits (requests, tokens, concurrency) with atomic reservations bound to each dispatch, crash recovery and an operator recovery CLI.
+- **Routing:** deterministic virtual models with explicit, bounded fallback between independent, authorized targets.
+- **Agent support:** client-executed function tools, tool results, SSE streaming and bounded structured output, each enabled per model. The gateway never runs tools.
+- **Offline modes:** MOCK, plus encrypted RECORD and offline REPLAY. An opt-in exact cache is available in LIVE mode.
+- **Operations:** read-only `doctor` diagnostics, an optional transactional quota audit history, and process-local metrics with no external telemetry.
+
+## Execution modes
+
+| Mode | Network | Use |
+| --- | --- | --- |
+| `mock` (default) | none | Deterministic synthetic responses for development and tests. No provider key. |
+| `live` | provider APIs | Real inference through authorized targets, guarded by quotas and evidence. |
+| `record` | provider APIs | `live`, plus encrypted storage of eligible responses. Requires explicit consent. |
+| `replay` | none | Serves recorded responses exactly, offline. A changed request is a miss. |
+
+The exact cache is an opt-in addition to `live` mode only. Details: [Architecture](docs/ARCHITECTURE.md).
+
+## Quickstart (offline, no provider account)
+
+This quickstart uses MOCK mode. It needs no provider key, account, payment method or hosted LLM. Every response comes from a synthetic engine, not a language model: it carries the header `X-ZeroCost-Synthetic: mock`, `"usage": null` and `"system_fingerprint": "zerocost-mock-v1"`.
+
+**Prerequisites:** Git, [uv](https://docs.astral.sh/uv/) and `curl`. uv installs Python 3.12 if it is missing.
 
 ```sh
+git clone https://github.com/Arnaudtav42/LLM-gateway.git zerocost-gateway
+cd zerocost-gateway
 uv sync --locked --all-groups
+```
+
+**Start the gateway.** The *gateway key* below is a local secret that your clients send to the gateway. It is **not** a provider API key. Generate a fresh one, and never reuse a published example value:
+
+```sh
+export ZEROCOST_EXECUTION_MODE=mock
+export ZEROCOST_GATEWAY_API_KEY="$(uv run --locked python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 uv run --locked uvicorn zerocost_gateway.main:app --host 127.0.0.1 --port 8000
 ```
 
-`GET /health` and `GET /version` remain public. `GET /v1/models` and `POST /v1/chat/completions` require `Authorization: Bearer <gateway key>`, configured separately as `ZEROCOST_GATEWAY_API_KEY`. An unset key blocks protected endpoints. The service can start without keys or external network access. `.env.example` is illustrative and not automatically loaded.
+Settings come only from `ZEROCOST_*` environment variables; no `.env` file is loaded. Before you start, check that your shell exports no other `ZEROCOST_*` variable (`env | grep ZEROCOST_`).
 
-`/v1/models` lists configured, authorized and policy-eligible aliases; a listing does not guarantee remaining quota. Completion supports text, function tools, tool results and OpenAI-compatible SSE for explicitly enabled compatible registry models. JSON-object and a bounded subset of JSON Schema output are available for explicitly verified models. Gemini tool continuation requires an explicit per-model `gemini_signature_policy` and is non-streaming only; without it, and for other unsupported combinations, requests fail closed. Requests, tools and output tokens have finite limits. Usage is `null` when unavailable. Errors use `{"error":{"message":...,"type":...,"code":...,"param":null}}`; client authentication failures are 401, provider authentication failures are 502, and policy rejections are 403.
+**In a second terminal,** export the same `ZEROCOST_GATEWAY_API_KEY` value, then:
 
-## Live configuration and billing
+```sh
+curl -s http://127.0.0.1:8000/health
+curl -s -H "Authorization: Bearer $ZEROCOST_GATEWAY_API_KEY" http://127.0.0.1:8000/v1/models
+curl -s -H "Authorization: Bearer $ZEROCOST_GATEWAY_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model": "mock-text", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32}' \
+  http://127.0.0.1:8000/v1/chat/completions
+```
 
-Live use requires an authorized account and credential and independent verification of current model availability, account free-tier eligibility, effective provider-side billing protection and quota scopes. Configuration must bind current evidence to the exact target. See [.env.example](.env.example) and [registry setup](docs/M02_CONFIGURATION.md). The guard rejects stale or missing verification, unapproved models, unknown policies, invalid secrets, disabled live execution and enabled paid fallback. Mock and replay are offline and cannot execute live; record is an explicitly consented live mode. It does **not** independently check the provider account or verify that the evidence exists. A local Boolean or evidence string is not proof of provider-side protection. SQLite quotas enforce configured local limits but cannot see provider usage from other clients.
+The completion returns `"content": "Synthetic response from the ZeroCost mock engine."`.
 
-On 2026-12-01, [Groq's model list](https://console.groq.com/docs/models) included `openai/gpt-oss-20b`, its [rate-limit documentation](https://console.groq.com/docs/rate-limits) showed a free-plan entry, and its [LiteLLM documentation](https://console.groq.com/docs/litellm) showed the `groq/` provider prefix. [Billing documentation](https://console.groq.com/docs/billing-faqs) distinguishes Free and paid Developer plans. None verifies a particular account. The implementation uses the official Groq API endpoint. The owner reports that a localhost smoke request returned HTTP 200 and subsequently appeared on the Groq usage dashboard. This was not independently observed; no response content, latency or token usage was supplied.
+**OpenAI SDK and LangChain:** the bundled example runs text, a two-turn tool call, JSON output and two error scenarios. It refuses to continue if a response is not marked synthetic.
 
-Strict zero-cost operation requires effective provider-side billing controls. Local checks and estimates cannot guarantee that an external provider will not charge. See [SECURITY.md](docs/SECURITY.md).
+```sh
+uv run --locked python examples/mock_offline.py
+uv run --locked python examples/mock_offline.py --client langchain   # optional
+```
 
-For the current owner-operated, provider-by-provider live validation procedure, see [docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md). For the original M01 owner-attested localhost-only path, see the [M01-V.1 validation report](docs/milestones/M01_VALIDATION_REPORT.md). It documents scoped evidence, expiry, a dedicated loopback launcher, hidden local credential entry, and the one-request smoke command. Do not run it in CI. The normal application entry point does not permit owner-attested execution.
+**Stop:** press `Ctrl+C` in the gateway terminal.
 
-## Multi-provider registry (M02)
+**With Docker Compose instead.** Compose builds the image locally from this checkout; no prebuilt image is published. It binds `127.0.0.1:8000` and runs with a read-only root filesystem, no capabilities and a non-root user:
 
-[Registry setup](docs/M02_CONFIGURATION.md) describes accounts, optional projects, environment secret references, explicit targets, shared quota-scope associations, provider-specific evidence and an owner-only smoke command. Set `ZEROCOST_REGISTRY_FILE` to opt in; otherwise the existing M01 Groq environment configuration continues to work. The [example](config/gateway.example.yaml) is illustrative and disabled. Gemini and OpenRouter require separate account/model evidence and credentials; neither has been live verified. Registry changes require restart. The smoke client accepts `--model <public-alias>`.
+```sh
+export ZEROCOST_GATEWAY_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+docker compose up --build --wait
+docker compose down        # add -v to also delete the quota-data volume
+```
 
-## Quota configuration
+Mock aliases: `mock-text`, `mock-agent`, `mock-json`, `mock-rate-limit`, `mock-unavailable`, `mock-timeout`, `mock-invalid` and `mock-truncated`.
 
-Live execution now requires explicitly configured quota scopes and limits, including on the legacy Groq path. See [M03 quotas](docs/M03_QUOTAS.md) for the mandatory migration, SQLite persistence, estimator limitations and local read-only inspection. Local counters are not authoritative provider usage; no quota values in the examples describe a real provider.
+## OpenAI SDK compatibility
 
-## Security configuration (M05)
-
-[Dispatch security and migration](docs/M05_SECURITY.md) describes the common evidence policy, new legacy and OpenRouter verification fields, target-bound reservations, and safe operator recovery. Existing configurations require review before live use; the gateway cannot independently guarantee provider billing protection.
-
-## Virtual models and routing
-
-[Routing setup](docs/M04_ROUTING.md) documents explicit virtual aliases, mandatory checks, strategy weights, attempt and deadline limits, conservative fallback and read-only inspection. The response `model` is the selected physical public alias. Examples are disabled, and real-provider routing has not been live-verified.
-
-## Agent compatibility (M06, VALIDATED within the scoped v0.1.0 matrix)
-
-[Agent setup and limitations](docs/M06_AGENT_COMPATIBILITY.md) describes model-specific capability assertions, local tool execution, physical-alias pinning, structured outputs, stream accounting and owner-only examples. Gemini non-streaming tool continuation uses opt-in native metadata preservation; Gemini tool streaming remains disabled.
-
-Live owner-reported results:
-- **Passed live:** Groq text, non-streaming tools, text streaming and streamed tool-call reconstruction; Gemini text and native non-streaming tool continuation; OpenRouter Flint text; virtual text and agent routing on Groq.
-- **Deferred:** Gemini text streaming, OpenRouter tool calling and OpenRouter streaming. OpenRouter Nemotron is not a validated release target.
-
-Automated tests never use live providers.
-
-## OpenAI SDK example
-
-With the separate OpenAI Python SDK installed and an authorized target configured:
+Point any OpenAI client at the gateway, and use the gateway key as the API key:
 
 ```python
 import os
@@ -64,119 +105,118 @@ client = OpenAI(
     api_key=os.environ["ZEROCOST_GATEWAY_API_KEY"],
     max_retries=0,
 )
-response = client.chat.completions.create(
-    model=os.environ["ZEROCOST_PUBLIC_MODEL"],
+reply = client.chat.completions.create(
+    model="mock-text",
     messages=[{"role": "user", "content": "Hello"}],
-    max_tokens=64,
+    max_tokens=32,
 )
-print(response.choices[0].message.content)
+print(reply.choices[0].message.content)
 ```
 
-## Tests and Docker
+Only chat completions and model listing are implemented; embeddings, images, audio and the Assistants or Responses APIs are not. Unsupported parameters are refused, not ignored.
+
+## Minimal agent example
+
+The gateway returns tool calls. Your code runs the tool and sends the result back:
+
+```python
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+                "additionalProperties": False,
+            },
+        },
+    }
+]
+messages = [{"role": "user", "content": "Weather in Paris?"}]
+
+first = client.chat.completions.create(
+    model="mock-agent", messages=messages, tools=tools, tool_choice="auto", max_tokens=64
+)
+call = first.choices[0].message.tool_calls[0]
+messages += [
+    first.choices[0].message,
+    {"role": "tool", "tool_call_id": call.id, "content": "Paris is sunny."},
+]
+final = client.chat.completions.create(
+    model="mock-agent", messages=messages, tools=tools, max_tokens=64
+)
+print(final.choices[0].message.content)
+```
+
+`examples/mock_offline.py` contains the complete, tested version.
+
+## Providers and capability boundaries
+
+The v0.1.0 live evidence is narrow. In an owner-operated campaign on 2026-12-04, one free-tier model per provider was tested (owner-reported, not independently observed):
+
+| Provider (tested model) | Validated live | Deferred or disabled |
+| --- | --- | --- |
+| Groq (`openai/gpt-oss-20b`) | text, two-turn tools, text streaming, streamed tool calls | complete streaming agent loop (not live-tested) |
+| Gemini (`gemini-3.5-flash-lite`) | text, native non-streaming tool continuation | text streaming, tool streaming |
+| OpenRouter (one free "Flint" model) | text | tool calling, streaming |
+
+Structured output, RECORD, REPLAY and the exact cache are verified offline only. Results for one model do not carry over to other models, and providers change models, limits and terms on their own schedule. Full matrix: [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
+
+## Security and cost-control assumptions
+
+- **Zero cost is enforced locally, not guaranteed.** Free-tier status, billing protection and quota limits are *attested by you* in the configuration. The gateway checks that this evidence exists and is current, but it cannot see your provider account. Use the billing controls each provider offers.
+- **One deployment, one trust domain:** one machine, a local filesystem, and a single gateway key shared by every client of that instance.
+- **Fail closed:** missing evidence, an unknown policy, an expired verification or an ambiguous provider failure stops the request. It never triggers a silent retry or a paid fallback.
+- **Model output is untrusted data.** The gateway bounds sizes and never executes tools, but it is **not** a prompt-injection defence.
+- **Using this gateway does not change provider rules.** Respect each provider's terms; the gateway must not be used to evade quotas or account restrictions.
+
+Read [docs/SECURITY.md](docs/SECURITY.md) before any live use.
+
+## Documentation
+
+| Topic | Document |
+| --- | --- |
+| Architecture and request lifecycle | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| Provider capability matrix | [docs/CAPABILITIES.md](docs/CAPABILITIES.md) |
+| Security model and limitations | [docs/SECURITY.md](docs/SECURITY.md) |
+| Operations: diagnostics, recovery, backups, image updates | [docs/OPERATIONS.md](docs/OPERATIONS.md) |
+| Registry and providers | [docs/M02_CONFIGURATION.md](docs/M02_CONFIGURATION.md) |
+| Quotas | [docs/M03_QUOTAS.md](docs/M03_QUOTAS.md) |
+| Routing | [docs/M04_ROUTING.md](docs/M04_ROUTING.md) |
+| Dispatch security | [docs/M05_SECURITY.md](docs/M05_SECURITY.md) |
+| Agents, tools, streaming | [docs/M06_AGENT_COMPATIBILITY.md](docs/M06_AGENT_COMPATIBILITY.md) |
+| Owner-operated live validation | [docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md) |
+| Testing strategy | [docs/TESTING.md](docs/TESTING.md) |
+| Roadmap and milestone reports | [docs/ROADMAP.md](docs/ROADMAP.md), [docs/milestones/](docs/milestones/) |
+| Changes | [CHANGELOG.md](CHANGELOG.md) |
+
+## Known limitations
+
+- Single process, single machine. SQLite needs a local filesystem; network filesystems are unsupported.
+- Local counters are not provider truth. Usage from other clients of the same account is invisible.
+- The registry loads at startup; changes need a restart.
+- Gemini continuation state is held in process memory and lost on restart.
+- Protected storage offers no secure deletion. The audit history keeps sanitized metadata only, and that metadata is not encrypted.
+- How real providers react to `Accept-Encoding: identity`, the 1 MiB response cap, and recovery after physical storage failure are not verified.
+- No external penetration test or independent certification has been performed.
+- Only linux/arm64 container builds have been run and tested.
+
+See [docs/SECURITY.md](docs/SECURITY.md) for the complete list.
+
+## Development and contributing
 
 ```sh
+uv sync --locked --all-groups
+uv run --locked pytest -q            # offline; sockets and DNS are blocked
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked pytest -v
-docker compose up --build
+sh scripts/validate_docker.sh        # optional, needs Docker; synthetic and offline
 ```
 
-### Offline mock (M07.1)
+No provider credential is needed for any of these. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and [docs/SECURITY.md](docs/SECURITY.md#reporting-a-vulnerability) before reporting a vulnerability.
 
-`ZEROCOST_EXECUTION_MODE=mock` is the default. It is fully synthetic: it needs no provider key and makes no network call. Only the gateway key is required:
+## Licence
 
-```sh
-ZEROCOST_GATEWAY_API_KEY=<any-local-test-value> uvicorn zerocost_gateway.main:app --host 127.0.0.1 --port 8000
-ZEROCOST_GATEWAY_API_KEY=<same-value> python examples/mock_offline.py            # OpenAI SDK
-ZEROCOST_GATEWAY_API_KEY=<same-value> python examples/mock_offline.py --client langchain
-```
-
-Scenario aliases: `mock-text`, `mock-agent`, `mock-json`, `mock-rate-limit`, `mock-unavailable`, `mock-timeout`, `mock-invalid`, `mock-truncated`. Responses carry `X-ZeroCost-Synthetic: mock` and report `usage: null`. The prefix `mock-` is reserved: live registry and legacy aliases using it are refused at startup. Streaming is not mocked. See [execution modes](docs/ARCHITECTURE.md#m071-execution-modes-and-deterministic-mock).
-
-### Protected storage foundation (M07.2)
-
-`src/zerocost_gateway/storage/` contains encrypted, principal-bound storage primitives. It is **disabled by default**; RECORD and REPLAY (M07.3) and the opt-in LIVE exact cache (M07.4) use it. Generate a synthetic or test key with `python -m zerocost_gateway.storage.keygen`, and store real keys like credentials, outside the repository. See [ARCHITECTURE](docs/ARCHITECTURE.md#m072-protected-storage-foundation) and [SECURITY](docs/SECURITY.md#m072-protected-storage-threat-model).
-
-### Record and offline replay (M07.3)
-
-`ZEROCOST_EXECUTION_MODE=record` runs the normal live pipeline and stores eligible completions (non-streaming text or validated JSON, no tools, complete, `COMMITTED` accounting) in the protected store. It needs every live setting plus `ZEROCOST_RECORDING_CONSENT=true` and protected storage. Completion text can be sensitive even when encrypted: record only workloads you are authorized to keep. Responses carry `X-ZeroCost-Recording: recorded` or `not_recorded` with a reason.
-
-`ZEROCOST_EXECUTION_MODE=replay` serves those exact recordings offline for the aliases listed in `ZEROCOST_REPLAY_ALIASES` (JSON list), with no provider key, quota or network. Responses carry `X-ZeroCost-Synthetic: replay` and `usage: null`; a changed request is a 404 `replay_not_found`. Replay is not a cache. Offline demonstration (synthetic, in-process):
-
-```sh
-env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/record_replay_offline.py
-```
-
-See [ARCHITECTURE](docs/ARCHITECTURE.md#m073-secure-record-and-offline-replay) and [SECURITY](docs/SECURITY.md#m073-record-and-replay-threat-model).
-
-### Exact cache and storage administration (M07.4)
-
-In LIVE mode, `ZEROCOST_CACHE_ENABLED=true` with `ZEROCOST_CACHE_CONSENT=true` and protected storage enables an exact completion cache. It covers non-streaming text and validated JSON without tools. Every hit is re-authorized against the current zero-cost policy and evidence. A hit makes no provider call and no quota reservation, and it reports `usage: null` with `X-ZeroCost-Cache: hit`. A hit reuses one earlier sampled answer: do not enable the cache when every call needs fresh sampling. The cache is refused in MOCK, REPLAY and RECORD.
-
-`python -m zerocost_gateway.storage.admin {stats,list,delete,cleanup,purge}` administers protected entries locally. It shows metadata only and is limited to the principal of `ZEROCOST_GATEWAY_API_KEY`. Keys come from the environment. It deletes single entries, never files. Offline demonstration (synthetic, in-process):
-
-```sh
-env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/exact_cache_offline.py
-```
-
-See [ARCHITECTURE](docs/ARCHITECTURE.md#m074-exact-cache-live-opt-in) and [SECURITY](docs/SECURITY.md#m074-exact-cache-and-storage-administration-threat-model).
-
-`sh scripts/validate_docker.sh` reproducibly validates the image offline with synthetic data ([details](docs/TESTING.md#m06-v-operational-validation)). Tests block socket connections and DNS and use injected fake providers or HTTP mock transports; they require no credentials. Compose binds localhost only. Building requires the base images and locked packages. The gateway image runs as a non-root user.
-
-## Metrics (M08.1)
-
-`GET /metrics` returns process-local gateway metrics in the Prometheus text format, and requires the gateway key:
-
-```sh
-curl -s -H "Authorization: Bearer $ZEROCOST_GATEWAY_API_KEY" http://127.0.0.1:8000/metrics
-```
-
-It covers requests, status classes, sanitized error codes, in-flight requests and durations; upstream attempts and their latency; quota transitions reported by the ledger; confirmed provider tokens; and cache, replay, recording and mock outcomes. Labels come from fixed sets: never prompts, aliases, keys or identifiers. Counters reset when the process restarts, and each worker has its own. Metrics are not quota accounting or billing evidence. There is no external telemetry. Offline demonstration:
-
-```sh
-env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/metrics_offline.py
-```
-
-See [ARCHITECTURE](docs/ARCHITECTURE.md#m081-observability-and-metrics) and [SECURITY](docs/SECURITY.md#m081-metrics-privacy-and-trust-boundary).
-
-## Quota audit history (M08.2)
-
-Opt-in, LIVE and RECORD only. With `ZEROCOST_AUDIT_ENABLED=true` and an owner-only `ZEROCOST_AUDIT_DATABASE`, every quota ledger transition is written to an outbox in the same transaction. It is then delivered at least once, without duplicates, to a separate audit database, where UNKNOWN reservations remain after the ledger prunes them. The history holds sanitized events only (states, reasons, amounts, provider token counts), never prompts, keys or identifiers of targets or accounts. It never affects enforcement: if the outbox fills, only new reservations are refused (`audit_backpressure`), and accepted requests always reconcile. Enabling it migrates the ledger to schema v5 (additive, never downgraded; older gateway versions refuse v5, so back up the ledger first if you may roll back). Retention is 30 days by default and is applied by an explicit cleanup. `deactivate --confirm END_AUDIT_COVERAGE` is refused while events are pending or work is open.
-
-```sh
-python -m zerocost_gateway.audit.admin status
-python -m zerocost_gateway.audit.admin drain
-python -m zerocost_gateway.audit.admin history --limit 20
-python -m zerocost_gateway.audit.admin export > audit.jsonl
-python -m zerocost_gateway.audit.admin cleanup --confirm
-env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/audit_offline.py   # offline demo
-```
-
-See [ARCHITECTURE](docs/ARCHITECTURE.md#m082-durable-quota-audit-history) and [SECURITY](docs/SECURITY.md#m082-quota-audit-history-privacy-integrity-and-failure-model).
-
-## Operator diagnostics (M08.3)
-
-`python -m zerocost_gateway.doctor` checks configuration, evidence, quota, protected storage and audit health without changing anything. It never migrates, recovers, renews, drains, decrypts or contacts a provider. Each check is OK, WARNING, ERROR, DISABLED, NOT_APPLICABLE or NOT_VERIFIED, with a basis (local fact, owner-attested, recorded evidence). Quota figures are local accounting with UTC reset and release times. `--json` gives a versioned contract. Exit codes are 0 OK, 1 WARNING, 2 ERROR, 3 internal failure and 64 usage.
-
-Unresolved reservations are recovered explicitly, with the gateway stopped and a backup taken:
-
-```sh
-python -m zerocost_gateway.doctor --json
-python -m zerocost_gateway.quotas.admin unresolved
-python -m zerocost_gateway.quotas.admin preview --reservation <id>
-python -m zerocost_gateway.quotas.admin recover-orphans --confirm RECOVER_ORPHANED_DISPATCHES
-python -m zerocost_gateway.quotas.admin release-slot --reservation <id> --confirm CONFIRMED_TERMINAL_PROVIDER_REQUEST
-env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/doctor_offline.py   # offline demo
-```
-
-`release-slot` frees only the concurrent slot of an UNKNOWN reservation; its conservative charge stays until the window releases it. See [OPERATIONS](docs/OPERATIONS.md) for the workflow, backups and maintenance.
-
-## Reliability (M08.4)
-
-Failures stay conservative. A lost response, a killed gateway or a failed reconciliation is charged as UNKNOWN at its estimate, never as zero, and is never retried. Audit, metrics and storage failures never cause a retry, a fallback or an accounting reset. The ledger refuses a clock that steps behind its last committed time. Demo and tests: `env -i PATH=/usr/bin:/bin .venv-local/bin/python examples/reliability_offline.py` and `tests/integration/test_reliability_m08.py`. Operational notes are in [OPERATIONS](docs/OPERATIONS.md#5-reliability-notes-m084).
-
-## Scope and license
-
-The registry is startup-loaded. Hot reload and the exact cache are not implemented; RECORD and REPLAY are described above. Automatic fallback is limited to explicitly authorized independent targets after provider 429 and never after streamed bytes. Fake responses exist only for explicit test injection. See [architecture](docs/ARCHITECTURE.md), [requirements](docs/REQUIREMENTS.md), [testing](docs/TESTING.md), and [roadmap](docs/ROADMAP.md). LangChain is an optional example dependency, not a gateway runtime dependency.
-
-Licensed under the [Apache License, Version 2.0](LICENSE). Copyright 2026 Arnaudtav42; see [NOTICE](NOTICE). Third-party dependencies keep their own licenses.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE). Third-party dependencies keep their own licences; an image you build ships their notices under `/app/licenses/`. If you **redistribute** a built image, the licence obligations of its contents, including making the source of its GPL and LGPL Debian packages available, are yours: read [OPERATIONS.md §7](docs/OPERATIONS.md#7-distribution-notices-in-the-container-image) first.

@@ -16,6 +16,11 @@ dependencies = [
     "uvicorn>=0.34,<1",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Arnaudtav42/LLM-gateway"
+Repository = "https://github.com/Arnaudtav42/LLM-gateway"
+Issues = "https://github.com/Arnaudtav42/LLM-gateway/issues"
+
 [dependency-groups]
 dev = [
     "httpx>=0.28,<1",
@@ -34,6 +39,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zerocost_gateway"]
+
+# Agent instructions and milestone validation reports stay in the source
+# repository; they are not needed to build, test or install the package.
+[tool.hatch.build.targets.sdist]
+exclude = ["/AGENTS.md", "/CLAUDE.md", "/docs/milestones"]
 
 [tool.ruff]
 target-version = "py312"

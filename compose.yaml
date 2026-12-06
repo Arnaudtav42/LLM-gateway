@@ -5,6 +5,10 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - quota-data:/app/data
+    # M09.2: the gateway key is passed through from the invoking shell, never stored here.
+    # Unset or empty, every protected endpoint refuses requests. Default mode is MOCK.
+    environment:
+      ZEROCOST_GATEWAY_API_KEY: ${ZEROCOST_GATEWAY_API_KEY:-}
     # M09.1: the same restrictions scripts/validate_docker.sh runs the image under. The
     # image ships Debian SUID tools (mount, su, passwd...): no-new-privileges and no
     # capabilities keep them from granting privileges to the gateway user.

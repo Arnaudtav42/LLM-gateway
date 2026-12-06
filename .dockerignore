@@ -8,3 +8,5 @@
 !src/zerocost_gateway/
 !src/zerocost_gateway/**/
 !src/zerocost_gateway/**/*.py
+!scripts/third_party_notices.py
+!packaging/SOURCES.txt

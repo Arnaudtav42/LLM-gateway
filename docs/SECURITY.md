@@ -1,6 +1,52 @@
 # Security model
 
-Per-milestone sections below describe the implemented controls (M01–M06, and M07.1 execution modes with the offline mock). Cache, record/replay and observability controls (M07.2–M08) remain future requirements. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); all other provider and agent paths are verified offline only, and deferred capabilities stay disabled or unadvertised. Do not expose the service to untrusted networks without appropriate external controls.
+Per-milestone sections below describe the implemented controls (M01–M08) and the M09.1 audit. Owner-reported live evidence covers only the scoped v0.1.0 matrix in [M06_VALIDATION_REPORT §27.10](milestones/M06_VALIDATION_REPORT.md); all other provider and agent paths are verified offline only, and deferred capabilities stay disabled or unadvertised. Do not expose the service to untrusted networks without appropriate external controls.
+
+## Supported deployment model and limitations (v0.1.0)
+
+This summary takes precedence over older per-milestone wording.
+
+**Supported deployment:**
+
+- One gateway process on one machine you administer, with its SQLite databases on a **local filesystem**. Network filesystems, shared volumes between hosts and multiple gateway instances on one ledger are unsupported.
+- The host, its administrators and every same-user process are trusted. Database, key and audit files must be owner-only, which the gateway creates and checks.
+- Bind to loopback (the defaults and `compose.yaml` do). Any wider exposure needs your own TLS, network controls and rate limiting in front.
+- **Shared-key trust domain:** every client presenting the gateway key has the same authority over quotas, recordings, cache entries and metrics. Clients of one instance are not isolated from each other.
+
+**Cost controls are local and owner-attested:**
+
+- Free-tier eligibility, pricing, billing protection, quota scopes and limits are evidence **you** enter. The guard checks that the evidence exists, matches the target and is unexpired; it cannot see your provider account.
+- Provider-side billing is outside the gateway's control. There is **no absolute guarantee against provider charges**; configure each provider's own billing protection and keep payment methods off free-tier accounts.
+- Local quota counters are not provider truth: other clients of the same account are invisible, and ambiguous outcomes stay charged as `UNKNOWN`.
+
+**Known limitations:**
+
+- **Local OpenSSL:** the container ships OpenSSL 3.5.10. Any other Python used to run the gateway must link OpenSSL 3.5.10, 4.0.4, 4.1.1 or later. The reviewed development environment (3.5.9) must be remediated before any further live use.
+- **Clock rollback:** the ledger refuses operations while the wall clock is behind its last committed time (HTTP 503 `quota_persistence`). Never set the clock back to clear it ([OPERATIONS.md §5](OPERATIONS.md#5-reliability-notes-m084)).
+- **Protected storage backups:** a backup is only as protected as the storage key, which must be kept separately. Restoring an older copy, or running two copies of one database, resets or forks its encryption counter and brings back entries deleted since ([M07.2 limits](#m072-protected-storage-threat-model)). With a different storage key, the database refuses to open; key rotation is not implemented.
+- **Secure deletion:** deletion removes rows, not every physical copy. SQLite free pages, WAL files, filesystem journals, snapshots and backups may keep ciphertext. No secure-deletion guarantee is made.
+- **Audit metadata:** the audit history holds sanitized events (states, reasons, amounts, token counts, times) without prompts or keys, but it is **not encrypted**: the timing and volume of use are readable by anyone who can read the file.
+- **Physical storage failure** (disk full, I/O errors, power loss) is NOT_VERIFIED. The gateway refuses rather than pretends when it cannot write, but recovery after media corruption is not tested.
+- **Ledger identity (deferred, M09.1-F15):** the ledger has no identity marker, so someone able to replace or edit it can roll back consumption. File permissions and the trusted-host model are the only protection.
+- **Prompt injection:** the gateway is **not** a prompt-injection defence. Model output, including tool calls, is untrusted data; the gateway never executes tools.
+- **Assurance:** no external penetration test, independent audit or certification has been performed. The M09.1 review was an internal audit with public scanners.
+
+## Reporting a vulnerability
+
+Please **do not** open a public issue, discussion or pull request for a suspected vulnerability.
+
+The intended channel is **GitHub Private Vulnerability Reporting**: the **Report a vulnerability** button on the repository's [Security tab](https://github.com/Arnaudtav42/LLM-gateway/security). A report sent that way is visible only to the maintainer until an advisory is published. Include:
+
+- the affected version or commit;
+- the configuration, with secrets removed;
+- steps to reproduce;
+- the impact.
+
+Never include real provider keys, gateway keys, storage keys or databases.
+
+**Current status: not yet enabled.** The maintainer turns the feature on in the repository settings after the repository becomes public, and will update this section when that is done. Until then, if the Security tab has no **Report a vulnerability** button, open a public issue that asks for a private contact. Put no vulnerability details in that issue.
+
+There is no security e-mail address. This is a best-effort personal project: there is no guaranteed response time and no bounty.
 
 ## Threats and controls
 
@@ -245,6 +291,6 @@ Full findings, scanner evidence and the risk register: [M09.1 report](milestones
   A refusal is a generic `provider_response` error (local reasons `response_too_large`, `unsupported_content_encoding`), accounted as UNKNOWN with no retry or fallback. Whether real providers honour `identity` on non-streaming calls is NOT_VERIFIED: one that compressed anyway would fail closed. The streaming adapter reads raw bytes and never decompresses.
 - **Unsupported ledger schemas are refused before any change (M09.1-F01).** The quota ledger checks `user_version` before switching to WAL, so a future-schema file keeps its exact bytes, journal mode included. The `.init.lock` file next to it is still created.
 - **Storage budget ignores `size` (M09.1-F02).** See the M07.2 limitation above.
-- **Container.** `compose.yaml` now runs with a read-only root filesystem, a `/tmp` tmpfs, no capabilities and `no-new-privileges`, as `scripts/validate_docker.sh` already did. The Debian base image ships SUID tools (`mount`, `su`, `passwd`...) and has unfixed util-linux, SQLite and other advisories (per-advisory dispositions: M09.1 report §16). These restrictions keep the gateway user from gaining privileges through them. A deployment that does not use compose must apply the same flags. The base images are pinned by tag, not by digest (digest pinning approved for M09.2).
+- **Container.** `compose.yaml` now runs with a read-only root filesystem, a `/tmp` tmpfs, no capabilities and `no-new-privileges`, as `scripts/validate_docker.sh` already did. The Debian base image ships SUID tools (`mount`, `su`, `passwd`...) and has unfixed util-linux, SQLite and other advisories (per-advisory dispositions: M09.1 report §16). These restrictions keep the gateway user from gaining privileges through them. A deployment that does not use compose must apply the same flags. M09.1 pinned the base images by tag only. M09.2 pins them by digest and removes pip from the runtime image ([OPERATIONS.md §6](OPERATIONS.md#6-updating-container-base-images)).
 - **Ledger identity and substitution (M09.1-F15, deferred).** The quota ledger has no file identity marker. Anyone able to replace or edit it can roll consumption back (an older copy), substitute another ledger or an empty file, or plant triggers that run with SQLite's default `trusted_schema`. Owner-only permissions and the trusted single-host model are the only protections. A new identity mechanism would need a format change and is deferred.
 - **System OpenSSL.** The image pins Debian `3.5.10-1~deb13u1` (fixes the November 2026 OpenSSL advisories, including CVE-2026-35190, a TLS 1.3 key-share out-of-bounds read reachable before certificate verification). Any other Python used to run the gateway must link OpenSSL 3.5.10 (or 4.0.4 / 4.1.1) or later.
