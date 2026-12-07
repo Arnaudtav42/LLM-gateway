@@ -1,6 +1,8 @@
 # M09.3 — Final Consolidation & GitHub Release
 
-Date: 2026-12-07. **Status: IN_PROGRESS.** M09 remains IN_PROGRESS. M09.3 stays IN_PROGRESS until the owner confirms the final hosted CI run and the actual publication of the tag and release.
+Date: 2026-12-07. **Status: VALIDATED** (owner, 2026-12-07; section 6). **M09 VALIDATED. v0.1.0 RELEASED** (2026-12-07, GitHub pre-release, source only).
+
+**Revision 2 (2026-12-07):** final publication evidence and owner validation (section 6). Sections 1–5 describe the state before publication; the pending gates in sections 2 and 5 are closed by section 6.
 
 Scope: ZeroCost LLM Gateway 0.1.0, Apache-2.0, a **source-only experimental release** at https://github.com/Arnaudtav42/LLM-gateway. No PyPI package, prebuilt container image or GHCR package is published, and no wheel or sdist is attached to the release.
 
@@ -8,7 +10,7 @@ What was not done:
 - no live inference;
 - no provider credential, private configuration, owner database, storage key, private backup or private mapping was read;
 - no history rewrite, ref deletion, backup deletion or image deletion;
-- no push, tag, visibility change or release publication by the agent;
+- no push, tag, visibility change or release publication by the agent (the owner pushed, tagged and published);
 - no new feature: this sub-milestone changes documentation and status records only.
 
 ## 1. Consolidation (2026-12-06)
@@ -89,3 +91,65 @@ This report is part of the commit it describes, so it cannot quote that commit's
 4. Push only the tag: `git push origin refs/tags/v0.1.0`.
 5. Publish the GitHub release from `v0.1.0`: source only, with no attached binaries. Marking it as a pre-release is the owner's choice; the release notes say that the release is experimental.
 6. Report the evidence. The owner then decides whether M09.3, and M09, are VALIDATED.
+
+## 6. Publication evidence and owner validation (2026-12-07): VALIDATED
+
+The owner confirmed the publication and verified it through the public GitHub pages. The agent also read the public GitHub data for the repository, read-only and without logging in, and compared it with the local repository. "Owner-reported" marks evidence the agent did not observe.
+
+**Release**
+
+| Item | Value | Source |
+| --- | --- | --- |
+| Repository | https://github.com/Arnaudtav42/LLM-gateway, public | owner-reported; consistent with public access |
+| Release | [v0.1.0](https://github.com/Arnaudtav42/LLM-gateway/releases/tag/v0.1.0), "ZeroCost LLM Gateway v0.1.0 — Initial Release", published 2026-12-07, marked **Pre-release**, not a draft, **0 attached assets** | owner-reported and observed |
+| Release commit | `6f7ce84f8b7da95cf5d4b9098ab370a53cf7dd9e` ("chore(release): finalize v0.1.0 documentation") | owner-reported and observed |
+| Tag | annotated `v0.1.0`, tag object `36f8259ed8f696321094cd5a095c037169eb8991`, pointing at `6f7ce84`; tagger is the repository's no-reply identity | observed: the local tag and the public tag ref are the same object |
+| `main` | `6f7ce84`; the local `main` equals `origin/main` | observed locally |
+| Licence | Apache-2.0, recognized by GitHub | owner-reported and observed |
+| Public README, release notes, provider compatibility table | accessible and rendered correctly | owner-reported |
+
+**Hosted workflow runs (all succeeded)**
+
+| Run | Event and ref | Commit | Result |
+| --- | --- | --- | --- |
+| CI #1 | push, `main` | `6bcc69b` | success |
+| CI #2 | push, `main` | `6f7ce84` | success |
+| CI #3 | push, tag `v0.1.0` | `6f7ce84` | success |
+| CodeQL #1 (default setup) | `main` | `6bcc69b` | success |
+| CodeQL #2 (default setup, push on `main`) | `main` | `6f7ce84` | success |
+| Dependency graph update (`uv`) | `main` | `6bcc69b` | success |
+
+- All six runs were reported by the owner and observed on the public run list.
+- CodeQL code-scanning alerts: **none, owner-reported.** Alert lists need authenticated access, which the agent did not use.
+- CodeQL is GitHub static analysis. It is not an independent security audit.
+
+**Owner validation.** The owner marked:
+- **M09.3 VALIDATED**;
+- **M09 VALIDATED**;
+- **v0.1.0 RELEASED** (2026-12-07).
+
+**What stays true after the release:**
+
+- **Source only.** There is no PyPI package, prebuilt container image or GHCR package, and nothing is attached to the release. The Debian GPL/LGPL corresponding-source obligation still blocks any future prebuilt image ([OPERATIONS.md §7](../OPERATIONS.md#7-distribution-notices-in-the-container-image)).
+- **Security limitations.** Every documented limitation and residual risk stands unchanged ([SECURITY.md](../SECURITY.md#supported-deployment-model-and-limitations-v010); M09.1 and M09.2 reports):
+  - zero cost is not guaranteed;
+  - single machine and trusted host;
+  - one gateway key per trust domain;
+  - local counters are not the provider's own numbers;
+  - no secure deletion, and the audit metadata is not encrypted;
+  - not a prompt-injection defence;
+  - no independent audit, penetration test or certification;
+  - image vulnerability scans covered arm64 only.
+- **Deferred capabilities.** They are unchanged ([ROADMAP](../ROADMAP.md#deferred-beyond-v010), [CAPABILITIES](../CAPABILITIES.md)):
+  - Gemini streaming;
+  - OpenRouter tools and streaming;
+  - complete streaming agent loops;
+  - live upstream 429 fallback;
+  - RECORD and the exact cache against real providers;
+  - registry hot reload;
+  - per-application authentication and multi-tenant isolation.
+- **Release integrity.** The `v0.1.0` tag and release must not be moved or recreated. Later changes go into new versions.
+- **Private material.** The private backups, mappings, replacement rules, local checkpoint refs and the unsanitized history stay unpublished.
+- **Next work.** Work after v0.1.0, including any v0.2.0 milestone, needs explicit owner authorization; none has started.
+
+This section is committed after the release commit. It changes documentation only and is not part of the `v0.1.0` tag.
