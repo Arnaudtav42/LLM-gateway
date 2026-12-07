@@ -149,6 +149,13 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 - **Deliverables:** Audit results and release candidate.
 - **Acceptance criteria:** Critical findings resolved; owner reviews release and license; live smoke only opt-in.
 
+## Hackathon readiness cycle (after v0.1.0; not a release)
+
+- **Status:** IN_PROGRESS on the branch `hackathon-readiness` (authorized 2026-12-07; baseline `main` at `51a9df1`). Limited preparation for the Agent Stack 48 hackathon (2026-12-11). It does not authorize v0.2.0, a merge into `main` or any change to `v0.1.0`.
+- **H00 Hackathon Readiness Review:** **VALIDATED** (owner, 2026-12-07, within its documented scope; [report](hackathon/H00_READINESS_REPORT.md)). A review and plan; no code change and no live request.
+- **H01 Agent Compatibility Baseline:** **IN_PROGRESS** (authorized 2026-12-07). An offline agent harness and framework tests (OpenAI SDK, LangChain, LangGraph) against the real gateway, with no production code change.
+- **Planned, each needing explicit owner authorization:** H02 narrow compatibility fixes, H03 configuration and documentation, H04 offline container rehearsal, H05 owner-operated live canary.
+
 ## Deferred beyond v0.1.0
 
 - **Capabilities deferred by the scoped M06 acceptance** (owner decision, 2026-12-04): Gemini text streaming; OpenRouter tool calling (Flint and Nemotron) and streaming; Nemotron as a release target; complete streaming agent loops; live upstream 429 fallback (offline only); virtual Gemini selection with native continuation. See [M06_VALIDATION_REPORT §27.10–§28](milestones/M06_VALIDATION_REPORT.md).
