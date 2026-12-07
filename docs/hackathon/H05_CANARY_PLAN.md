@@ -1,0 +1,92 @@
+# H05 bounded live canary plan (revised in H03)
+
+**Owner-operated. Not executed. H05 needs explicit owner authorization.** This plan replaces the scenario table in section 8 of the H00 report. That section's preconditions and data-collection list still apply. The rules below take precedence.
+
+## 1. Preconditions
+
+- **H04 passed.** The gateway runs in the hardened container through `local_server`. Clients run in the trusted client container with `--network container:<gateway>` (see [H04_REHEARSAL.md](H04_REHEARSAL.md)).
+- **Evidence is fresh.** Free-tier, billing and pricing evidence was re-verified **on the day**, for each provider used: `verified_at`, `expires_at` at most 24 hours later, and `pricing_verified_at`. Expired or stale attestations are never extended without re-verifying. If any evidence would expire during a stage, stop before that stage.
+- **Ledger backed up.** The owner's existing quota ledger was backed up with every gateway stopped, and is reused: no new database, no reset.
+- **Limits decided.** Local limits were decided before the first request (limits freeze on first use). They must admit each stage's **peak** reservation below (section 2) times the concurrency, which is 1 throughout this plan.
+- **Capabilities match the stage.** The private registry declares only LIVE capabilities, as in [`config/agent.example.yaml`](../../config/agent.example.yaml). A candidate from [`config/agent.h05-candidates.example.yaml`](../../config/agent.h05-candidates.example.yaml) is merged **only** for the stage that needs it:
+  1. after checking the provider's documentation for that exact model;
+  2. with a gateway restart.
+
+  If its stage fails, revert it.
+- **Client settings.** `max_retries=0` everywhere. Fixed synthetic prompts and the fictional tools from `tests/agent_harness/tools.py` only. One request at a time.
+
+## 2. Stages
+
+Run the stages in this order. A stage starts only if every earlier stage passed or was explicitly skipped.
+
+**Reading the budget columns.** The figures come from the gateway's estimator, measured on the H01 synthetic paths:
+- reserved input is about 1.31–1.42 tokens per byte, plus the full `max_tokens`;
+- real prompts with longer instructions reserve more.
+
+The caps are **planning ceilings**: if a reconciled reservation exceeds its stage cap, stop. They are not predictions of provider usage.
+
+| Stage | Scenario | Max requests | Max reserved tokens: stage total (single peak) | `max_tokens` per request | Required capabilities | Expected accounting |
+| --- | --- | --- | --- | --- | --- | --- |
+| **1** | Groq short tool loop: OpenAI SDK, `agent-groq`, 2 tool rounds then a final answer | 3 | 15,000 (5,000) | 1,024 | `tool_calling`, `tool_history` (LIVE) | 3 COMMITTED |
+| **2** | Gemini short tool loop: native continuation, `agent-gemini`, 2 rounds then a final answer | 3 | 15,000 (5,000) | 1,024 | `tool_calling`, `tool_history`, `gemini_signature_policy: required` (LIVE) | 3 COMMITTED |
+| **3** | Groq structured answer after tool history: 1 tool round, then a flat strict `json_schema` answer with the history and no `tools`, then the same with `json_object` | 4 | 20,000 (5,000) | 1,024 | + `json_output`, `json_schema_output`, `json_after_tool_history` (candidate) | 4 COMMITTED |
+| **4** | Nested and optional schemas on Groq: one schema with local `$defs`, one with a nullable `anyOf` field; each is asked once without history and once after 1 tool round | 6 | 25,000 (5,000) | 1,024 | as stage 3 | 6 COMMITTED |
+| **5** | Real frameworks (client image): a LangGraph 3-turn loop on `agent-groq`, then `with_structured_output(..., method="json_schema", strict=True)` (1 request); a LangChain 3-turn loop on `agent-gemini` | 7 | 35,000 (5,000) | 1,024 | stages 1–3 | 7 COMMITTED |
+| **6** | Longer loops, only after 1, 2 and 5 pass: a Groq 5-turn loop, then a Groq 10-turn loop only if the 5-turn loop passed, then a Gemini 5-turn loop | 20 | 100,000 (8,000) | 1,024 | stages 1–2 | 20 COMMITTED |
+| **7** | OpenRouter tool calling, **only if** a free model and one exact endpoint are confirmed that day to list `tools` and `tool_choice`; `agent-openrouter`, reasoning excluded, 1 tool round then a final answer | 2 | 10,000 (5,000) | 1,024 | + `tool_calling`, `tool_history`, `openrouter_reasoning: exclude` (candidate) | 2 COMMITTED; on failure 1 UNKNOWN and stop |
+| **8** | Streaming, **only if** time and quota permit: a Groq 3-turn streaming tool loop with `stream_options.include_usage` | 3 | 15,000 (5,000) | 1,024 | + `streaming`, `tool_call_streaming`, `stream_usage` (declare only after checking) | 3 COMMITTED |
+| | **Hard cap** | **48** | | | | |
+
+**Notes on the stages:**
+- **Stage 2** keeps the task short, well within the continuation lifetime. Stage 6 keeps the Gemini 5-turn task within 10 minutes.
+- **Stage 3:** if Groq's documentation does not list structured outputs for the exact model, skip stages 3 and 4. Agent results then use the fresh-request workaround ([AGENT_GUIDE section 7.3](AGENT_GUIDE.md#73-structured-output-after-tool-history-on-gemini-or-any-target-without-the-capability)), which needs only `json_schema_output` without history. Test it as stage 3b: 1 request, 5,000-token cap.
+- **Stage 6:** the Groq 10-turn loop's peak is about 5,720 tokens of input plus 1,024 of output, which is below 8,000. If a local per-minute limit refuses it before dispatch with `local_quota_exhausted`, record that as the F05 measurement and stop the stage. It is not a gateway failure.
+- **Stages 7 and 8** are optional. Skip them rather than relax any rule.
+
+## 3. Pass criteria for every stage
+
+- Each response is HTTP 200, with `finish_reason` `tool_calls` on tool rounds and `stop` on the final answer. A `length` result fails the stage.
+- Tool-call IDs round-trip. Every tool argument validates against its schema. The application never executed a tool outside the allowlist.
+- Structured stages: the answer parses and validates against the requested schema.
+- Every reservation of the stage is COMMITTED, with provider-reported usage, and stays within the stage's caps. The remaining capacity drops by exactly the reconciled usage.
+- No diagnostic line other than the expected ones. No new `invalid_tool_call` detail code.
+
+## 4. Stop conditions
+
+Stop immediately, record the result, and do not retry.
+
+**Stop the stage and the provider on:**
+- any **unexpected UNKNOWN** reservation;
+- any **malformed provider response**: 502 `provider_response` (including the `invalid_tool_call` diagnostic) or a missing usage block;
+- any **authorization failure**: 401, 403 `zero_cost_policy` of any reason, 403 `no_authorized_target`, or `provider_authentication`;
+- any **pricing uncertainty**:
+  - a charge or a paid-plan prompt in a provider dashboard;
+  - a changed pricing page;
+  - evidence about to expire;
+  - a `billing_unknown` or `billing_evidence_expired` refusal;
+- an upstream 429, `continuation_unavailable`, or an unexpected `local_quota_exhausted` (see the stage 6 note);
+- any other unexpected 4xx or 5xx;
+- a reservation above the stage cap.
+
+**Stop the whole campaign on:**
+- two stage failures;
+- any single sign of a charge.
+
+**Never, at any point:**
+- paid fallback;
+- quota reset, a new ledger, a raised limit or a rotated credential to gain headroom;
+- extending stale attestations;
+- retrying after an ambiguous outcome.
+
+## 5. Record per request (sanitized: no prompt, body, key or identifier beyond the public alias)
+
+- the stage;
+- the alias;
+- the HTTP status;
+- `finish_reason`;
+- the reservation state;
+- the reserved tokens against the reconciled usage, and their ratio;
+- the latency;
+- any diagnostic reason or detail code.
+
+Report every stage as PASS, FAIL, SKIPPED or NOT VERIFIED. Only the owner marks results as LIVE.

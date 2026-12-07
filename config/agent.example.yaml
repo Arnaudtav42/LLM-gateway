@@ -1,0 +1,133 @@
+# H03 generic agent registry example. SANITIZED AND FAIL-CLOSED AS SHIPPED.
+#
+# Same format as config/live-validation.example.yaml, arranged for bounded agent
+# tasks (docs/hackathon/AGENT_GUIDE.md). Copy it to a Git-ignored
+# config/*.local.yaml; never edit an existing owner configuration with it.
+#
+# As shipped: every provider, account, credential, model, target, limit and alias is
+# disabled; live inference and paid fallback are off; evidence is expired (year 2000);
+# pricing is unknown. Nothing here states any provider's prices, limits, eligibility,
+# model availability or capabilities. Replace each VERIFY value only with facts you
+# checked yourself, today, for your own account.
+#
+# Capabilities declared below are ONLY those already live-validated by the owner
+# (docs/hackathon/H00_READINESS_REPORT.md section 2): tool_calling and tool_history on
+# the profile A and B models. Features implemented offline in H02 (JSON after tool
+# history, parallel_tool_calls, message name, nested schemas) are NOT declared here;
+# their candidate declarations are in config/agent.h05-candidates.example.yaml and may
+# be enabled only after the H05 stage that verifies them passes.
+#
+# Environment (see config/agent.example.env): ZEROCOST_MAX_OUTPUT_TOKENS caps every
+# request; ZEROCOST_PROVIDER_TIMEOUT_SECONDS bounds each provider call; the Gemini
+# continuation store is sized by ZEROCOST_GEMINI_CONTINUATION_TTL_SECONDS and
+# ZEROCOST_GEMINI_CONTINUATION_MAX_ENTRIES.
+
+providers:
+  - {id: groq, display_name: Groq, adapter_type: litellm, enabled: false}
+  - {id: gemini, display_name: Gemini Developer API, adapter_type: httpx, enabled: false}
+  - {id: openrouter, display_name: OpenRouter, adapter_type: httpx, enabled: false}
+
+accounts:
+  # VERIFY: authorization_status: authorized and billing_policy: free_only only after
+  # checking the account plan and billing settings.
+  - {id: agent-groq-account, provider_id: groq, enabled: false, billing_policy: unknown, authorization_status: unknown}
+  - {id: agent-gemini-account, provider_id: gemini, enabled: false, billing_policy: unknown, authorization_status: unknown}
+  - {id: agent-openrouter-account, provider_id: openrouter, enabled: false, billing_policy: unknown, authorization_status: unknown}
+
+projects:
+  - {id: agent-gemini-project, account_id: agent-gemini-account, enabled: false}
+
+credentials:
+  # Environment-variable NAMES only; values are typed at a hidden prompt.
+  - {id: agent-groq-key, account_id: agent-groq-account, secret_reference: ZC_GROQ_KEY, enabled: false}
+  - {id: agent-gemini-key, account_id: agent-gemini-account, project_id: agent-gemini-project, secret_reference: ZC_GEMINI_KEY, enabled: false}
+  - {id: agent-openrouter-key, account_id: agent-openrouter-account, secret_reference: ZC_OPENROUTER_KEY, enabled: false}
+
+models:
+  # VERIFY for each model: exact external ID, context_window, maximum_output_tokens
+  # (the per-model output cap; requests above it are refused), prices (0 for your
+  # account) and pricing_verified_at. Absent values fail closed.
+  # Profile A, primary agent provider (Groq). Live-validated: text, 2-turn tool agent.
+  - id: agent-groq-model
+    provider_id: groq
+    external_model_id: groq/replace-with-verified-model
+    display_name: Agent profile A (Groq)
+    enabled: false
+    supported_parameters: [max_tokens]
+    upstream_capabilities: {text_generation: true, tool_calling: true, tool_history: true}
+    gateway_capabilities: {text_generation: true, tool_calling: true, tool_history: true}
+  # Profile B, secondary agent provider (Gemini native generateContent).
+  # Live-validated: text, 2-turn native tool continuation with signatures (required).
+  # No JSON output after tool history, no parallel_tool_calls, no message name, no
+  # streaming of tools on Gemini: see the fresh-request workaround in the guide.
+  - id: agent-gemini-model
+    provider_id: gemini
+    external_model_id: gemini-replace-with-verified-model
+    display_name: Agent profile B (Gemini)
+    enabled: false
+    supported_parameters: [max_tokens]
+    gemini_signature_policy: required
+    upstream_capabilities: {text_generation: true, tool_calling: true, tool_history: true}
+    gateway_capabilities: {text_generation: true, tool_calling: true, tool_history: true}
+  # Profile C, complementary text provider (OpenRouter). Live-validated: text only.
+  # Tools stay off until a compatible endpoint is confirmed (H05 stage 7).
+  - id: agent-openrouter-model
+    provider_id: openrouter
+    external_model_id: replace/with-verified-model:free
+    display_name: Agent profile C (OpenRouter text)
+    enabled: false
+    supported_parameters: [max_tokens]
+    upstream_capabilities: {text_generation: true}
+    gateway_capabilities: {text_generation: true}
+
+quota_scopes:
+  - {id: agent-groq-scope, provider_id: groq, scope_type: account, entity_ids: [agent-groq-account]}
+  - {id: agent-gemini-scope, provider_id: gemini, scope_type: project, entity_ids: [agent-gemini-project]}
+  - {id: agent-openrouter-scope, provider_id: openrouter, scope_type: account, entity_ids: [agent-openrouter-account]}
+
+quota_limits:
+  # LOCAL HACKATHON BUDGET (source: local): deliberately small caps chosen by the
+  # operator, NOT provider limits. Add the provider's actual limits with
+  # source: operator (source_reference, verified_at, expires_at) from your console.
+  # Limits freeze on first use: decide them before the first request. Sizing:
+  # docs/hackathon/AGENT_GUIDE.md section 6.
+  - {id: agent-groq-concurrency, scope_id: agent-groq-scope, metric: CONCURRENT_REQUESTS, capacity: 2, window: {type: concurrent}, accounting_basis: actual, source: local, enabled: false}
+  - {id: agent-groq-requests-minute, scope_id: agent-groq-scope, metric: REQUESTS, capacity: 20, window: {type: rolling, duration_seconds: 60}, accounting_basis: actual, source: local, enabled: false}
+  - {id: agent-groq-tokens-minute, scope_id: agent-groq-scope, metric: TOKENS, capacity: 30000, window: {type: rolling, duration_seconds: 60}, accounting_basis: actual, source: local, allow_estimates: true, enabled: false}
+  - {id: agent-groq-tokens-day, scope_id: agent-groq-scope, metric: TOKENS, capacity: 400000, window: {type: rolling, duration_seconds: 86400}, accounting_basis: actual, source: local, allow_estimates: true, enabled: false}
+  - {id: agent-gemini-concurrency, scope_id: agent-gemini-scope, metric: CONCURRENT_REQUESTS, capacity: 2, window: {type: concurrent}, accounting_basis: actual, source: local, enabled: false}
+  - {id: agent-gemini-requests-minute, scope_id: agent-gemini-scope, metric: REQUESTS, capacity: 10, window: {type: rolling, duration_seconds: 60}, accounting_basis: actual, source: local, enabled: false}
+  # Continuation guard: at most 240 Gemini requests per 1800 s keeps the in-memory
+  # store (1800 s, 256 entries, one entry per successful answer) from ever filling.
+  # Keep capacity <= max_entries minus the concurrency cap, with the window = TTL.
+  - {id: agent-gemini-continuation-guard, scope_id: agent-gemini-scope, metric: REQUESTS, capacity: 240, window: {type: rolling, duration_seconds: 1800}, accounting_basis: actual, source: local, enabled: false}
+  - {id: agent-gemini-tokens-day, scope_id: agent-gemini-scope, metric: TOKENS, capacity: 200000, window: {type: rolling, duration_seconds: 86400}, accounting_basis: actual, source: local, allow_estimates: true, enabled: false}
+  - {id: agent-openrouter-requests-day, scope_id: agent-openrouter-scope, metric: REQUESTS, capacity: 20, window: {type: rolling, duration_seconds: 86400}, accounting_basis: actual, source: local, enabled: false}
+  - {id: agent-openrouter-tokens-day, scope_id: agent-openrouter-scope, metric: TOKENS, capacity: 40000, window: {type: rolling, duration_seconds: 86400}, accounting_basis: actual, source: local, allow_estimates: true, enabled: false}
+
+verification_evidence:
+  # VERIFY and replace. The year-2000 dates are expired on purpose; owner_attested
+  # evidence lasts at most 24 hours. Never extend expired evidence without
+  # re-verifying.
+  - {id: agent-groq-evidence, provider_id: groq, account_id: agent-groq-account, credential_id: agent-groq-key, model_id: agent-groq-model, source: owner_attested, account_plan: unknown, payment_method: unknown, evidence_reference: private-owner-note-groq, documentation_reference: "https://console.groq.com/docs/billing-faqs", verified_at: "2000-01-01T00:00:00+00:00", expires_at: "2000-01-01T01:00:00+00:00"}
+  - {id: agent-gemini-evidence, provider_id: gemini, account_id: agent-gemini-account, project_id: agent-gemini-project, credential_id: agent-gemini-key, model_id: agent-gemini-model, source: owner_attested, account_plan: unknown, payment_method: unknown, evidence_reference: private-owner-note-gemini, documentation_reference: "https://ai.google.dev/gemini-api/docs/pricing", verified_at: "2000-01-01T00:00:00+00:00", expires_at: "2000-01-01T01:00:00+00:00"}
+  - {id: agent-openrouter-evidence, provider_id: openrouter, account_id: agent-openrouter-account, credential_id: agent-openrouter-key, model_id: agent-openrouter-model, source: owner_attested, account_plan: unknown, payment_method: unknown, byok_disabled: false, upstream_provider: replace/with-verified-endpoint, evidence_reference: private-owner-note-openrouter, documentation_reference: "https://openrouter.ai/pricing", verified_at: "2000-01-01T00:00:00+00:00", expires_at: "2000-01-01T01:00:00+00:00"}
+
+targets:
+  # Physical aliases. Every turn after the first of a tool conversation must use one
+  # of these (tool history is refused on virtual aliases).
+  - {id: agent-groq-target, provider_id: groq, model_id: agent-groq-model, account_id: agent-groq-account, credential_id: agent-groq-key, quota_scope_ids: [agent-groq-scope], quota_scopes_verified: false, priority: 90, public_model_alias: agent-groq, verification_evidence_id: agent-groq-evidence, enabled: false}
+  - {id: agent-gemini-target, provider_id: gemini, model_id: agent-gemini-model, account_id: agent-gemini-account, project_id: agent-gemini-project, credential_id: agent-gemini-key, quota_scope_ids: [agent-gemini-scope], quota_scopes_verified: false, priority: 60, public_model_alias: agent-gemini, verification_evidence_id: agent-gemini-evidence, enabled: false}
+  - {id: agent-openrouter-target, provider_id: openrouter, model_id: agent-openrouter-model, account_id: agent-openrouter-account, credential_id: agent-openrouter-key, quota_scope_ids: [agent-openrouter-scope], quota_scopes_verified: false, priority: 40, public_model_alias: agent-openrouter, verification_evidence_id: agent-openrouter-evidence, openrouter_provider: replace/with-verified-endpoint, enabled: false}
+
+routing_profiles:
+  # One provider attempt, no fallback after an upstream 429: a task never moves.
+  - {id: agent-single-attempt, strategy: balanced, max_provider_attempts: 1, max_candidate_evaluations: 3, deadline_seconds: 60, allow_rate_limit_fallback: false}
+
+virtual_models:
+  # Independent-task aliases: use them only for the FIRST request of a new task (or a
+  # single-request task), then pin the reported physical alias.
+  - {id: agent-task, routing_profile_id: agent-single-attempt, target_ids: [agent-groq-target, agent-gemini-target], enabled: false}
+  - {id: text-task, routing_profile_id: agent-single-attempt, target_ids: [agent-groq-target, agent-gemini-target, agent-openrouter-target], enabled: false}
+
+policies: {free_only: true, live_enabled: false, paid_fallback_enabled: false}

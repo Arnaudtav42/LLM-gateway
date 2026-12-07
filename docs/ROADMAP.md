@@ -155,8 +155,9 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 - **H00 Hackathon Readiness Review:** **VALIDATED** (owner, 2026-12-07, within its documented scope; [report](hackathon/H00_READINESS_REPORT.md)). A review and plan; no code change and no live request.
 - **H01 Agent Compatibility Baseline:** **VALIDATED** (owner, 2026-12-07, offline synthetic integration scope; [report](hackathon/H01_VALIDATION_REPORT.md)). An offline agent harness and framework tests (direct HTTP, OpenAI SDK, LangChain, LangGraph) against the real gateway; `langgraph` added to the `examples` group only; no production code change. Long agent loops are not live-tested.
 - **H02 Targeted Agent Compatibility Improvements:** **VALIDATED** (owner, 2026-12-07, offline validation scope; [report](hackathon/H02_VALIDATION_REPORT.md)). Narrow production changes, offline verified only: JSON answers after tool history (explicit `json_after_tool_history` capability), bounded nullable `anyOf` and local `$defs` references, `parallel_tool_calls`, message `name` and text-only content blocks, Gemini token-limit stops, operator-bounded Gemini continuation settings, sanitized tool-call diagnostics. Every new provider capability is NOT VERIFIED live.
-- **H03 Hackathon Configuration and Operator Guide:** **IN_PROGRESS** (authorized 2026-12-07). Configuration examples, operator guide, offline examples, H04 and H05 preparation; no production change.
-- **Planned, each needing explicit owner authorization:** H04 offline container rehearsal, H05 owner-operated live canary.
+- **H03 Hackathon Configuration and Operator Guide:** **VALIDATED** (owner, 2026-12-07, offline scope; [report](hackathon/H03_VALIDATION_REPORT.md)). Agent configuration examples and H05 candidates, [agent guide](hackathon/AGENT_GUIDE.md), offline examples in `examples/agents/`, [H04 rehearsal commands](hackathon/H04_REHEARSAL.md) and [H05 canary plan](hackathon/H05_CANARY_PLAN.md); no production change.
+- **H04 Secure Container Rehearsal:** **IN_PROGRESS** (authorized 2026-12-07). Offline hardened-container rehearsal with synthetic data only; no live inference; no owner ledger access.
+- **Planned, needing explicit owner authorization:** H05 owner-operated live canary.
 
 ## Deferred beyond v0.1.0
 

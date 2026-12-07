@@ -1,0 +1,29 @@
+# H05 CANDIDATE capability declarations. NOT FOR USE BEFORE H05 VERIFIES THEM.
+#
+# Each entry is a model fragment to merge into the matching model of
+# config/agent.example.yaml (same id) only after the named H05 stage passes live
+# (docs/hackathon/H05_CANARY_PLAN.md). Synthetic tests (H02) prove the gateway side
+# only; they say nothing about whether the provider model supports the feature.
+# Declare a capability in BOTH upstream_capabilities and gateway_capabilities, and
+# only after checking the provider's own documentation for your exact model.
+#
+# Gemini cannot take json_after_tool_history or parallel_tool_calls: the registry
+# refuses both for non-Groq/OpenRouter models.
+
+candidates:
+  - id: agent-groq-model
+    stage: H05-3 structured answer after tool history; H05-4 nested/optional schemas
+    supported_parameters: [max_tokens, parallel_tool_calls]
+    upstream_capabilities: {text_generation: true, tool_calling: true, tool_history: true, multiple_tool_calls: true, json_output: true, json_schema_output: true, json_after_tool_history: true}
+    gateway_capabilities: {text_generation: true, tool_calling: true, tool_history: true, multiple_tool_calls: true, json_output: true, json_schema_output: true, json_after_tool_history: true}
+  - id: agent-gemini-model
+    stage: H05-2 short Gemini tool loop (parallel calls only if observed)
+    supported_parameters: [max_tokens]
+    upstream_capabilities: {text_generation: true, tool_calling: true, tool_history: true, multiple_tool_calls: true}
+    gateway_capabilities: {text_generation: true, tool_calling: true, tool_history: true, multiple_tool_calls: true}
+  - id: agent-openrouter-model
+    stage: H05-7 only after a compatible model and endpoint are confirmed
+    supported_parameters: [max_tokens]
+    openrouter_reasoning: exclude
+    upstream_capabilities: {text_generation: true, tool_calling: true, tool_history: true}
+    gateway_capabilities: {text_generation: true, tool_calling: true, tool_history: true}
