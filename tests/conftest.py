@@ -10,6 +10,16 @@ from pydantic import SecretStr
 from zerocost_gateway.settings import Settings
 
 
+def pytest_configure(config):
+    # H01: a test with this marker pins a request the gateway currently refuses. It passes
+    # because the refusal is today's documented behaviour; the capability itself is
+    # UNSUPPORTED and must never be reported as a capability PASS.
+    config.addinivalue_line(
+        "markers",
+        "baseline_refusal: pins a currently refused request (capability UNSUPPORTED)",
+    )
+
+
 @pytest.fixture(autouse=True)
 def block_network(monkeypatch):
     def forbidden(*args, **kwargs):
