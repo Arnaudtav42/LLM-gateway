@@ -4,7 +4,7 @@
 
 ZeroCost LLM Gateway is a self-hosted, security-focused gateway that speaks the OpenAI chat-completions API and sends requests to free-tier LLM providers. It enforces transactional quotas, and it adds deterministic mock execution, encrypted recording and replay, and exact response caching.
 
-> **Status: v0.1.0 release candidate, experimental.** This is a single-machine tool for developers who control their own provider accounts. It is not a production-certified security product, it cannot guarantee that a provider will never charge you, and it does not implement every OpenAI endpoint.
+> **Status: v0.1.0, experimental.** This is a single-machine tool for developers who control their own provider accounts. It is not a production-certified security product, it cannot guarantee that a provider will never charge you, and it does not implement every OpenAI endpoint.
 >
 > **Distribution: source only.** v0.1.0 is published as source code in this repository. No prebuilt container image, container-registry package or PyPI package is published, and no wheel or sdist is attached to the release. Build and run everything from the source, including the Docker image.
 
@@ -201,7 +201,7 @@ Read [docs/SECURITY.md](docs/SECURITY.md) before any live use.
 - Protected storage offers no secure deletion. The audit history keeps sanitized metadata only, and that metadata is not encrypted.
 - How real providers react to `Accept-Encoding: identity`, the 1 MiB response cap, and recovery after physical storage failure are not verified.
 - No external penetration test or independent certification has been performed.
-- Only linux/arm64 container builds have been run and tested.
+- Container builds have been run and validated offline on linux/arm64 (locally) and on GitHub's hosted `ubuntu-latest` runner (x86-64) in CI. Vulnerability scans of the image covered the arm64 build only.
 
 See [docs/SECURITY.md](docs/SECURITY.md) for the complete list.
 

@@ -35,7 +35,7 @@ This summary takes precedence over older per-milestone wording.
 
 Please **do not** open a public issue, discussion or pull request for a suspected vulnerability.
 
-The intended channel is **GitHub Private Vulnerability Reporting**: the **Report a vulnerability** button on the repository's [Security tab](https://github.com/Arnaudtav42/LLM-gateway/security). A report sent that way is visible only to the maintainer until an advisory is published. Include:
+The channel is **GitHub Private Vulnerability Reporting**: the **Report a vulnerability** button on the repository's [Security tab](https://github.com/Arnaudtav42/LLM-gateway/security). A report sent that way is visible only to the maintainer until an advisory is published. Include:
 
 - the affected version or commit;
 - the configuration, with secrets removed;
@@ -44,7 +44,7 @@ The intended channel is **GitHub Private Vulnerability Reporting**: the **Report
 
 Never include real provider keys, gateway keys, storage keys or databases.
 
-**Current status: not yet enabled.** The maintainer turns the feature on in the repository settings after the repository becomes public, and will update this section when that is done. Until then, if the Security tab has no **Report a vulnerability** button, open a public issue that asks for a private contact. Put no vulnerability details in that issue.
+**Current status: enabled** (2026-12-07). If the **Report a vulnerability** button is ever unavailable, open a public issue that asks for a private contact. Put no vulnerability details in that issue.
 
 There is no security e-mail address. This is a best-effort personal project: there is no guaranteed response time and no bounty.
 

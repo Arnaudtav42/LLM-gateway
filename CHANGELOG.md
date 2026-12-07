@@ -4,9 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
-## [0.1.0] - Unreleased (release candidate)
+## [0.1.0] - 2026-12-07
 
-First public release candidate. **Experimental:** suitable for single-machine development and evaluation by developers who control their own provider accounts. No earlier public release exists; no tag or package has been published yet.
+First public release. **Experimental:** suitable for single-machine development and evaluation by developers who control their own provider accounts. Source only: no package or prebuilt image is published.
 
 ### Added
 
@@ -59,3 +59,6 @@ See [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 - Local counters are not provider truth. Gemini continuation state is held in process memory.
 - No secure deletion in protected storage. Audit metadata is not encrypted.
 - Not a prompt-injection defence. No external penetration test or certification has been performed.
+
+[Unreleased]: https://github.com/Arnaudtav42/LLM-gateway/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Arnaudtav42/LLM-gateway/releases/tag/v0.1.0
