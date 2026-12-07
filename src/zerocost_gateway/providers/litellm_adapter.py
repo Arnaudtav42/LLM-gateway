@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from zerocost_gateway.domain.contracts import (
     CompletionRequest,
@@ -78,6 +79,7 @@ class LiteLLMProvider:
                         "stop",
                         "tools",
                         "tool_choice",
+                        "parallel_tool_calls",
                         "response_format",
                     } | set(controls)
                     if not (
@@ -106,6 +108,7 @@ class LiteLLMProvider:
                             if hasattr(request.tool_choice, "model_dump")
                             else request.tool_choice
                         )
+                        and payload.get("parallel_tool_calls") == request.parallel_tool_calls
                         and payload.get("response_format")
                         == (request.response_format.upstream() if request.response_format else None)
                         # Gateway-fixed provider controls: exactly these keys and values.
@@ -197,6 +200,8 @@ class LiteLLMProvider:
                 if hasattr(request.tool_choice, "model_dump")
                 else request.tool_choice
             )
+        if request.parallel_tool_calls is not None:
+            kwargs["parallel_tool_calls"] = request.parallel_tool_calls
         if request.response_format is not None:
             kwargs["response_format"] = request.response_format.upstream()
         self_model = self.provider_model
@@ -277,6 +282,75 @@ _SAFE_FINISH = frozenset(
 )
 
 
+# H02: closed set of sanitized sub-reasons (the ``detail`` of ``invalid_tool_call``) naming
+# the ToolCall rule that refused a provider tool call. Built only from the validation
+# error's location and type: never from the call's id, name, arguments or other content.
+TOOL_CALL_DETAILS = frozenset(
+    {
+        "tool_calls_not_list",
+        "call_not_object",
+        "call_unexpected_field",
+        "id_missing",
+        "id_not_string",
+        "id_empty",
+        "id_too_long",
+        "type_missing",
+        "type_not_function",
+        "function_missing",
+        "function_not_object",
+        "function_unexpected_field",
+        "name_missing",
+        "name_invalid",
+        "arguments_missing",
+        "arguments_not_string",
+        "arguments_too_long",
+        "arguments_not_json",
+        "arguments_not_object",
+        "other",
+    }
+)
+_TOOL_CALL_RULES = {
+    ((), "model_type"): "call_not_object",
+    (("id",), "missing"): "id_missing",
+    (("id",), "string_type"): "id_not_string",
+    (("id",), "string_too_short"): "id_empty",
+    (("id",), "string_too_long"): "id_too_long",
+    (("type",), "missing"): "type_missing",
+    (("type",), "literal_error"): "type_not_function",
+    (("function",), "missing"): "function_missing",
+    (("function",), "model_type"): "function_not_object",
+    (("function", "name"), "missing"): "name_missing",
+    (("function", "name"), "string_type"): "name_invalid",
+    (("function", "name"), "string_pattern_mismatch"): "name_invalid",
+    (("function", "arguments"), "missing"): "arguments_missing",
+    (("function", "arguments"), "string_type"): "arguments_not_string",
+    (("function", "arguments"), "string_too_long"): "arguments_too_long",
+}
+
+
+def tool_call_detail(error: ValidationError) -> str:
+    """The sanitized rule code of the first ToolCall validation error."""
+    try:
+        first = error.errors(include_url=False, include_input=False)[0]
+        location, kind = tuple(str(part) for part in first["loc"]), first["type"]
+    except (IndexError, KeyError, TypeError):
+        return "other"
+    if kind == "extra_forbidden":
+        if len(location) == 1:
+            return "call_unexpected_field"
+        if len(location) == 2 and location[0] == "function":
+            return "function_unexpected_field"
+        return "other"
+    if location == ("function",) and kind == "value_error":
+        message = str(first.get("ctx", {}).get("error", ""))
+        if message == "arguments must be JSON":
+            return "arguments_not_json"
+        if message == "arguments must be a JSON object":
+            return "arguments_not_object"
+        return "other"
+    return _TOOL_CALL_RULES.get((location, kind), "other")
+
+
 class ResponseShapeError(ValueError):
     """A refused upstream response shape; ``reason`` and ``detail`` are sanitized codes."""
 
@@ -319,7 +393,7 @@ def normalize_response(data: dict) -> CompletionResult:
             finish if finish in _SAFE_FINISH else ("null" if finish is None else "other"),
         )
     if not isinstance(calls, list):
-        raise ResponseShapeError("invalid_tool_call")
+        raise ResponseShapeError("invalid_tool_call", "tool_calls_not_list")
     if len(calls) > 16:
         raise ResponseShapeError("too_many_tool_calls")
     # Reasoning models (for example GPT-OSS) can spend the whole output budget on
@@ -345,8 +419,10 @@ def normalize_response(data: dict) -> CompletionResult:
         usage = TokenUsage(*values)
     try:
         parsed = tuple(ToolCall.model_validate(call) for call in calls)
+    except ValidationError as exc:
+        raise ResponseShapeError("invalid_tool_call", tool_call_detail(exc)) from None
     except ValueError:
-        raise ResponseShapeError("invalid_tool_call") from None
+        raise ResponseShapeError("invalid_tool_call", "other") from None
     if len({call.id for call in parsed}) != len(parsed):
         raise ResponseShapeError("duplicate_tool_call_id")
     return CompletionResult(identifier, created, content, finish, usage, tool_calls=parsed)

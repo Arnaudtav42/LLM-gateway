@@ -56,10 +56,11 @@ REQUEST_FIELDS = frozenset(
         "stream_options",
         "tools",
         "tool_choice",
+        "parallel_tool_calls",
         "response_format",
     }
 )
-MESSAGE_FIELDS = frozenset({"role", "content", "tool_calls", "tool_call_id"})
+MESSAGE_FIELDS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name"})
 # nonce (12) + GCM tag (16): the stored size of an entry beyond its plaintext.
 ENVELOPE_OVERHEAD_BYTES = 28
 
@@ -76,8 +77,11 @@ def check_recordable_request(request: CompletionRequest) -> None:
         or request.stream_options is not None
         or request.tools is not None
         or request.tool_choice is not None
+        or request.parallel_tool_calls is not None
         or request.uses_tools()
         or any(m.tool_calls is not None or m.tool_call_id is not None for m in request.messages)
+        # H02: the identity covers role and content only; a named message is not recorded.
+        or any(m.name is not None for m in request.messages)
     ):
         raise RecordingUnsupportedError()
 

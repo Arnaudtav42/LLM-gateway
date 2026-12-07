@@ -154,8 +154,9 @@ Only the project owner may mark a milestone VALIDATED. Future milestones are tar
 - **Status:** IN_PROGRESS on the branch `hackathon-readiness` (authorized 2026-12-07; baseline `main` at `51a9df1`). Limited preparation for the Agent Stack 48 hackathon (2026-12-11). It does not authorize v0.2.0, a merge into `main` or any change to `v0.1.0`.
 - **H00 Hackathon Readiness Review:** **VALIDATED** (owner, 2026-12-07, within its documented scope; [report](hackathon/H00_READINESS_REPORT.md)). A review and plan; no code change and no live request.
 - **H01 Agent Compatibility Baseline:** **VALIDATED** (owner, 2026-12-07, offline synthetic integration scope; [report](hackathon/H01_VALIDATION_REPORT.md)). An offline agent harness and framework tests (direct HTTP, OpenAI SDK, LangChain, LangGraph) against the real gateway; `langgraph` added to the `examples` group only; no production code change. Long agent loops are not live-tested.
-- **H02 Targeted Agent Compatibility Improvements:** **IN_PROGRESS** (authorized 2026-12-07). Structured answers after tool history, bounded nested and optional schemas, `parallel_tool_calls`, Gemini truncation and continuation settings, sanitized diagnostics.
-- **Planned, each needing explicit owner authorization:** H03 configuration and documentation, H04 offline container rehearsal, H05 owner-operated live canary.
+- **H02 Targeted Agent Compatibility Improvements:** **VALIDATED** (owner, 2026-12-07, offline validation scope; [report](hackathon/H02_VALIDATION_REPORT.md)). Narrow production changes, offline verified only: JSON answers after tool history (explicit `json_after_tool_history` capability), bounded nullable `anyOf` and local `$defs` references, `parallel_tool_calls`, message `name` and text-only content blocks, Gemini token-limit stops, operator-bounded Gemini continuation settings, sanitized tool-call diagnostics. Every new provider capability is NOT VERIFIED live.
+- **H03 Hackathon Configuration and Operator Guide:** **IN_PROGRESS** (authorized 2026-12-07). Configuration examples, operator guide, offline examples, H04 and H05 preparation; no production change.
+- **Planned, each needing explicit owner authorization:** H04 offline container rehearsal, H05 owner-operated live canary.
 
 ## Deferred beyond v0.1.0
 

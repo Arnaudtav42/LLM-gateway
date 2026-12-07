@@ -23,11 +23,34 @@ def _canonical_message(message):
     return data
 
 
+# H02 approved upper bounds: an operator may raise the defaults (600 s, 128 entries) up to
+# these values; the per-entry payload limit stays 64 KiB and the stored payload total
+# never exceeds 16 MiB.
+MAX_TTL_SECONDS = 1800
+MAX_ENTRIES = 256
+MAX_ENTRY_BYTES = 65536
+MAX_TOTAL_BYTES = 16 * 1024 * 1024
+
+
 class ContinuationStore:
-    """Store ordered native model parts behind a keyed transcript fingerprint."""
+    """Store ordered native model parts behind a keyed transcript fingerprint.
+
+    Entries expire ``ttl`` seconds after they are written; reads never extend them. A full
+    store refuses new entries (no eviction), so an active conversation is never cut off
+    silently.
+    """
 
     def __init__(self, *, max_entries=128, max_bytes=65536, ttl=600, clock=time.monotonic):
-        if max_entries < 1 or max_bytes < 1 or ttl <= 0:
+        if (
+            type(max_entries) is not int
+            or not 1 <= max_entries <= MAX_ENTRIES
+            or type(max_bytes) is not int
+            or not 1 <= max_bytes <= MAX_ENTRY_BYTES
+            or isinstance(ttl, bool)
+            or not isinstance(ttl, (int, float))
+            or not 0 < ttl <= MAX_TTL_SECONDS
+            or max_entries * max_bytes > MAX_TOTAL_BYTES
+        ):
             raise ValueError("Invalid continuation store bounds")
         self.max_entries, self.max_bytes, self.ttl, self.clock = max_entries, max_bytes, ttl, clock
         self._key = secrets.token_bytes(32)

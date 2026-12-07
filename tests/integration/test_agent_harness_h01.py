@@ -272,24 +272,24 @@ async def test_s07_structured_answer_from_tool_results_in_a_fresh_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.baseline_refusal
 @pytest.mark.parametrize("provider", ["groq", "openrouter"])
-async def test_s07_structured_answer_after_tool_history_is_refused(
-    registry_data, verified_settings, provider
+@pytest.mark.parametrize("authorized", [True, False])
+async def test_s07_structured_answer_after_tool_history(
+    registry_data, verified_settings, provider, authorized
 ):
-    """UNSUPPORTED today: ``response_format`` in a conversation that contains tool calls.
+    """H02 (H01 N1): ``response_format`` after a completed tool history, no tools declared.
 
-    ``CompletionRequest`` treats tool history as tool use and refuses JSON output combined
-    with tools (``domain/contracts.py``), before any reservation. LangGraph's
-    ``create_react_agent(response_format=...)`` sends exactly this shape.
+    Accepted only for a target asserting ``json_after_tool_history``; otherwise refused
+    before dispatch (``unsupported_capability``), and the tool loop stays COMMITTED.
     """
-    script = [tool_turn(("lookup_record", '{"record_id":"rec-002"}')), final("{}")]
+    script = [tool_turn(("lookup_record", '{"record_id":"rec-002"}')), final('{"site":"gamma"}')]
+    caps = ("tool_calling", "tool_history", "json_output", "json_schema_output")
     gateway = build(
         registry_data,
         verified_settings,
         provider,
         script,
-        ("tool_calling", "tool_history", "json_output", "json_schema_output"),
+        caps + (("json_after_tool_history",) if authorized else ()),
     )
     async with gateway.openai() as client:
         run = await run_agent(
@@ -301,8 +301,36 @@ async def test_s07_structured_answer_after_tool_history_is_refused(
             budgets=Budgets(max_turns=2, max_requests=2),
             response_format={"type": "json_object"},
         )
-    assert run.status == "gateway:400:invalid_request"
-    assert len(gateway.upstream.bodies) == 1 and gateway.states() == {"COMMITTED": 1}
+    if not authorized:
+        assert run.status == "gateway:400:unsupported_capability"
+        assert len(gateway.upstream.bodies) == 1 and gateway.states() == {"COMMITTED": 1}
+        return
+    assert run.status == "final" and json.loads(run.final) == {"site": "gamma"}
+    last = gateway.upstream.bodies[-1]
+    assert last["response_format"] == {"type": "json_object"} and "tools" not in last
+    assert [m["role"] for m in last["messages"]] == ["user", "assistant", "tool"]
+    assert gateway.states() == {"COMMITTED": 2}
+
+
+@pytest.mark.asyncio
+async def test_s07_json_with_declared_tools_is_still_refused(registry_data, verified_settings):
+    """H02 negative: JSON output and tool declarations in one request stay refused (400)."""
+    caps = ("tool_calling", "tool_history", "json_output", "json_after_tool_history")
+    gateway = build(registry_data, verified_settings, "groq", [final("{}")], caps)
+    async with gateway.http() as http:
+        response = await http.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {gw.GATEWAY_KEY}"},
+            json={
+                "model": "g-one",
+                "messages": [{"role": "user", "content": "x"}],
+                "tools": Toolbox().definitions(),
+                "response_format": {"type": "json_object"},
+                "max_tokens": 64,
+            },
+        )
+    assert response.status_code == 400 and response.json()["error"]["code"] == "invalid_request"
+    assert gateway.upstream.bodies == [] and gateway.reservations() == []
 
 
 @pytest.mark.asyncio

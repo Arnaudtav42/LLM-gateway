@@ -29,7 +29,12 @@ def request(**updates):
     [
         {"messages": []},
         {"messages": [{"role": "tool", "content": "x"}]},
-        {"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]},
+        # H02: text-only blocks are accepted (flattened); other block forms stay refused.
+        {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]},
+        {"messages": [{"role": "user", "content": []}]},
+        {"messages": [{"role": "user", "content": [{"type": "text", "text": "x", "x": 1}]}]},
+        {"messages": [{"role": "tool", "tool_call_id": "c", "content": "x", "name": "t"}]},
+        {"messages": [{"role": "user", "content": "x", "name": "a.b"}]},
         {"temperature": 3},
         {"top_p": 0},
         {"max_tokens": 4097},

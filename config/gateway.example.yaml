@@ -26,6 +26,9 @@ models:
   # Gemini native continuation also needs an explicit model-specific
   # gemini_signature_policy: required or optional, verified by the operator.
   # Gemini tool streaming remains disabled. These comments assert no capabilities.
+  # H02 (Groq/OpenRouter only): json_after_tool_history permits a JSON answer after a
+  # completed tool history; list parallel_tool_calls in supported_parameters only after
+  # verifying the endpoint accepts it. See docs/M06_AGENT_COMPATIBILITY.md.
   - {id: example-groq-model, provider_id: groq, external_model_id: groq/example-model, display_name: Example, enabled: false}
   - {id: example-groq-model-2, provider_id: groq, external_model_id: groq/example-model-2, display_name: Example, enabled: false}
   - {id: example-gemini-model, provider_id: gemini, external_model_id: gemini-example-model, display_name: Example, enabled: false}

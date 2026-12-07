@@ -90,6 +90,7 @@ class ProviderResponseError(GatewayError):
             "invalid_tool_call",
             "duplicate_tool_call_id",
             "too_many_tool_calls",
+            "unexpected_parallel_tool_calls",
             "unsupported_finish_reason",
             "finish_reason_mismatch",
             "missing_content",

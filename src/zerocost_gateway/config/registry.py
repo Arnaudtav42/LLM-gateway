@@ -70,6 +70,9 @@ class Capabilities(Frozen):
     stream_usage: StrictBool | None = None
     json_output: StrictBool | None = None
     json_schema_output: StrictBool | None = None
+    # H02: a JSON (json_object/json_schema) final answer in a request that carries a
+    # completed tool history but declares no tools. Groq and OpenRouter only.
+    json_after_tool_history: StrictBool | None = None
     structured_output: StrictBool | None = None
     streaming: StrictBool | None = None
     vision: StrictBool | None = None
@@ -96,9 +99,9 @@ class Model(Frozen):
     request_price: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
     pricing_verified_at: datetime | None = None
     source_references: tuple[str, ...] = ()
-    supported_parameters: tuple[Literal["temperature", "top_p", "stop", "max_tokens"], ...] = (
-        "max_tokens",
-    )
+    supported_parameters: tuple[
+        Literal["temperature", "top_p", "stop", "max_tokens", "parallel_tool_calls"], ...
+    ] = ("max_tokens",)
 
     @model_validator(mode="after")
     def gateway_features(self):
@@ -108,6 +111,13 @@ class Model(Frozen):
             raise ValueError("OpenRouter reasoning policy requires an OpenRouter model")
         if len(set(self.supported_parameters)) != len(self.supported_parameters):
             raise ValueError("duplicate supported parameter")
+        # H02: Gemini generateContent has no parallel-call control and no JSON output in
+        # this gateway; these assertions cannot be honoured there.
+        if self.provider_id not in {"groq", "openrouter"} and (
+            "parallel_tool_calls" in self.supported_parameters
+            or self.gateway_capabilities.json_after_tool_history
+        ):
+            raise ValueError("unsupported gateway capability")
         if any(
             (
                 self.gateway_capabilities.structured_output,

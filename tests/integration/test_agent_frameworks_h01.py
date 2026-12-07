@@ -342,25 +342,40 @@ async def test_langchain_structured_output_flat_model(registry_data, verified_se
 
 
 @pytest.mark.asyncio
-@pytest.mark.baseline_refusal
 @pytest.mark.parametrize(
-    "schema, rule",
+    "schema, payload",
     [
-        (WithOptional, "unsupported complex schema"),  # anyOf for Optional[str]
-        (Nested, "schema references unsupported"),  # $defs/$ref for a nested model
-        (Tree, "schema references unsupported"),  # recursive $ref
+        (WithOptional, '{"site":"beta","note":null}'),  # nullable anyOf
+        (Nested, '{"inner":{"value":3}}'),  # local $defs/$ref
     ],
 )
-async def test_langchain_structured_output_complex_models_are_refused(
-    registry_data, verified_settings, schema, rule
+async def test_langchain_structured_output_optional_and_nested_models(
+    registry_data, verified_settings, schema, payload
 ):
+    """H02: nullable ``anyOf`` and local ``$defs`` references are inside the bounded subset.
+
+    The client sends ``$defs``/``$ref``; the provider receives the inlined schema.
+    """
+    gateway = build(registry_data, verified_settings, "groq", [final(payload)], JSON_CAPS)
+    assert await structured(gateway, schema) == schema.model_validate_json(payload)
+    upstream = json.dumps(gateway.upstream.bodies[0]["response_format"])
+    assert "$ref" not in upstream and "$defs" not in upstream
+    assert gateway.states() == {"COMMITTED": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.baseline_refusal
+async def test_langchain_structured_output_recursive_model_is_refused(
+    registry_data, verified_settings
+):
+    """A recursive model (a ``$ref`` cycle) stays refused before any reservation."""
     import openai
 
     gateway = build(registry_data, verified_settings, "groq", [final("{}")], JSON_CAPS)
     with pytest.raises(openai.BadRequestError) as caught:
-        await structured(gateway, schema)
+        await structured(gateway, Tree)
     assert caught.value.body["code"] == "invalid_request"
-    assert rule in rejection(sent(gateway))[2]
+    assert "recursive schema unsupported" in rejection(sent(gateway))[2]
     assert gateway.upstream.bodies == [] and gateway.reservations() == []
 
 
@@ -377,54 +392,68 @@ async def test_langchain_structured_output_open_map_is_accepted(registry_data, v
 
 
 @pytest.mark.asyncio
-@pytest.mark.baseline_refusal
-async def test_langchain_function_calling_structured_output_is_refused(
-    registry_data, verified_settings
+@pytest.mark.parametrize("listed", [True, False])
+async def test_langchain_function_calling_structured_output(
+    registry_data, verified_settings, listed
 ):
-    """``method="function_calling"`` sends ``parallel_tool_calls: false`` and a named choice."""
+    """H02: ``method="function_calling"`` sends ``parallel_tool_calls: false`` and a named
+    choice. Forwarded only when the target lists the parameter; otherwise refused (400)."""
     import openai
 
     gateway = build(
         registry_data,
         verified_settings,
         "groq",
-        [final("{}")],
+        [tool_turn(("Flat", FLAT_JSON))],
         JSON_CAPS + ("named_tool_selection",),
+        supported_parameters=("max_tokens", "parallel_tool_calls") if listed else None,
     )
-    with pytest.raises(openai.BadRequestError):
-        await structured(gateway, Flat, "function_calling")
+    if not listed:
+        with pytest.raises(openai.BadRequestError) as caught:
+            await structured(gateway, Flat, "function_calling")
+        assert caught.value.body["code"] == "unsupported_capability"
+        assert gateway.upstream.bodies == [] and gateway.reservations() == []
+        return
+    assert await structured(gateway, Flat, "function_calling") == Flat(site="beta", count=2)
     body = sent(gateway)
     assert body["parallel_tool_calls"] is False
     assert body["tool_choice"] == {"type": "function", "function": {"name": "Flat"}}
-    assert rejection(body)[:2] == ("extra_forbidden", ("parallel_tool_calls",))
-    assert gateway.upstream.bodies == []
+    upstream = gateway.upstream.bodies[0]
+    assert upstream["parallel_tool_calls"] is False
+    assert upstream["tool_choice"] == {"type": "function", "function": {"name": "Flat"}}
+    assert gateway.states() == {"COMMITTED": 1}
 
 
 @pytest.mark.asyncio
-@pytest.mark.baseline_refusal
 @pytest.mark.parametrize("value", [True, False])
-async def test_langchain_parallel_tool_calls_control_is_refused(
-    registry_data, verified_settings, value
-):
-    import openai
-
-    gateway = build(registry_data, verified_settings, "groq", [final("x")])
+async def test_langchain_parallel_tool_calls_control(registry_data, verified_settings, value):
+    """H02: ``bind_tools(parallel_tool_calls=...)`` is forwarded to a target that lists the
+    parameter; ``True`` also needs ``multiple_tool_calls``. Negative cases: see H02 tests."""
+    caps = gw.AGENT_CAPABILITIES + (("multiple_tool_calls",) if value else ())
+    gateway = build(
+        registry_data,
+        verified_settings,
+        "groq",
+        [final("x")],
+        caps,
+        supported_parameters=("max_tokens", "parallel_tool_calls"),
+    )
     async with gateway.http() as http:
         llm = chat_model(http, "g-one", max_tokens=64).bind_tools(
             Toolbox().definitions(), parallel_tool_calls=value
         )
-        with pytest.raises(openai.BadRequestError):
-            await llm.ainvoke("x")
+        assert (await llm.ainvoke("x")).content == "x"
     assert sent(gateway)["parallel_tool_calls"] is value
-    assert rejection(sent(gateway))[:2] == ("extra_forbidden", ("parallel_tool_calls",))
+    assert gateway.upstream.bodies[0]["parallel_tool_calls"] is value
 
 
 @pytest.mark.asyncio
-@pytest.mark.baseline_refusal
-async def test_langgraph_response_format_after_tool_loop_is_refused(
-    registry_data, verified_settings
+@pytest.mark.parametrize("authorized", [True, False])
+async def test_langgraph_response_format_after_tool_loop(
+    registry_data, verified_settings, authorized
 ):
-    """``create_react_agent(response_format=...)``: JSON output with tool history."""
+    """H02 (H01 N1): ``create_react_agent(response_format=...)``: JSON output after the
+    tool loop. Needs ``json_after_tool_history``; refused before dispatch otherwise."""
     pytest.importorskip("langgraph")
     import warnings
 
@@ -436,7 +465,7 @@ async def test_langgraph_response_format_after_tool_loop_is_refused(
         verified_settings,
         "groq",
         loop_script(2) + [final(FLAT_JSON)],
-        JSON_CAPS,
+        JSON_CAPS + (("json_after_tool_history",) if authorized else ()),
     )
     toolbox = Toolbox()
     async with gateway.http() as http:
@@ -447,12 +476,18 @@ async def test_langgraph_response_format_after_tool_loop_is_refused(
                 langchain_tools(toolbox),
                 response_format=Flat,
             )
-        with pytest.raises(openai.BadRequestError):
-            await agent.ainvoke({"messages": [("user", "x")]}, {"recursion_limit": 8})
+        if not authorized:
+            with pytest.raises(openai.BadRequestError) as caught:
+                await agent.ainvoke({"messages": [("user", "x")]}, {"recursion_limit": 8})
+            assert caught.value.body["code"] == "unsupported_capability"
+        else:
+            state = await agent.ainvoke({"messages": [("user", "x")]}, {"recursion_limit": 8})
+            assert state["structured_response"] == Flat(site="beta", count=2)
     body = sent(gateway)
     assert "response_format" in body and any(m["role"] == "tool" for m in body["messages"])
-    assert rejection(body)[2].endswith("combined JSON and tool calling unsupported")
-    assert len(gateway.upstream.bodies) == 2 and gateway.states() == {"COMMITTED": 2}
+    assert "tools" not in body
+    calls = 3 if authorized else 2
+    assert len(gateway.upstream.bodies) == calls and gateway.states() == {"COMMITTED": calls}
 
 
 # -- Message shapes ---------------------------------------------------------------------------
@@ -492,27 +527,41 @@ async def test_langchain_message_shapes_accepted(registry_data, verified_setting
 
 
 @pytest.mark.asyncio
-@pytest.mark.baseline_refusal
 @pytest.mark.parametrize(
-    "variant, rule",
+    "variant, index, expected",
     [
-        ("ai_name", ("extra_forbidden", "name")),
-        ("human_name", ("extra_forbidden", "name")),
-        ("human_text_blocks", ("string_type", "content")),
-        ("tool_text_blocks", ("string_type", "content")),
-        ("human_image_block", ("string_type", "content")),
+        ("ai_name", 1, {"name": "researcher"}),
+        ("human_name", 0, {"name": "analyst"}),
+        ("human_text_blocks", 0, {"content": "Look up rec-001."}),
+        ("tool_text_blocks", 2, {"content": '{"ok":true}'}),
     ],
 )
-async def test_langchain_message_shapes_refused(registry_data, verified_settings, variant, rule):
+async def test_langchain_message_shapes_h02(
+    registry_data, verified_settings, variant, index, expected
+):
+    """H02: message ``name`` is forwarded; text-only blocks are sent as one string."""
+    gateway = build(registry_data, verified_settings, "groq", [final("x"), final("Done.")])
+    async with gateway.http() as http:
+        llm = chat_model(http, "g-one", max_tokens=64).bind_tools(Toolbox().definitions())
+        assert (await llm.ainvoke(lc_history(variant))).content == "Done."
+    upstream = gateway.upstream.bodies[0]["messages"][index]
+    assert {key: upstream[key] for key in expected} == expected
+    assert gateway.states() == {"COMMITTED": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.baseline_refusal
+async def test_langchain_image_block_is_refused(registry_data, verified_settings):
+    """Non-text content stays refused before any reservation (no multimodal support)."""
     import openai
 
     gateway = build(registry_data, verified_settings, "groq", [final("x")])
     async with gateway.http() as http:
         llm = chat_model(http, "g-one", max_tokens=64).bind_tools(Toolbox().definitions())
         with pytest.raises(openai.BadRequestError):
-            await llm.ainvoke(lc_history(variant))
-    kind, loc, _ = rejection(sent(gateway))
-    assert (kind, loc[-1]) == rule and loc[0] == "messages"
+            await llm.ainvoke(lc_history("human_image_block"))
+    kind, loc, message = rejection(sent(gateway))
+    assert loc[0] == "messages" and "only text content blocks are supported" in message
     assert gateway.upstream.bodies == [] and gateway.reservations() == []
 
 
@@ -520,14 +569,20 @@ async def test_langchain_message_shapes_refused(registry_data, verified_settings
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "schema, accepted",
-    [(Flat, True), (OpenMap, True), (WithOptional, False), (Nested, False), (Tree, False)],
+    # H02: optional (nullable anyOf) and nested ($defs/$ref) models are accepted.
+    [(Flat, True), (OpenMap, True), (WithOptional, True), (Nested, True), (Tree, False)],
 )
 async def test_openai_sdk_parse_with_pydantic_models(
     registry_data, verified_settings, schema, accepted
 ):
     import openai
 
-    payload = {Flat: FLAT_JSON, OpenMap: '{"counts":{"a":1}}'}.get(schema, "{}")
+    payload = {
+        Flat: FLAT_JSON,
+        OpenMap: '{"counts":{"a":1}}',
+        WithOptional: '{"site":"beta","note":null}',
+        Nested: '{"inner":{"value":3}}',
+    }.get(schema, "{}")
     gateway = build(registry_data, verified_settings, "groq", [final(payload)], JSON_CAPS)
     async with gateway.openai() as client:
         if accepted:

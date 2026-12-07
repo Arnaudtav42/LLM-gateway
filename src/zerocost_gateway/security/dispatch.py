@@ -101,6 +101,10 @@ def enforce_capabilities(settings, registry, target, request, estimator):
         model = registry.get_model(target.model_id)
         supported = set(model.supported_parameters)
         context = model.context_window
+    if target.provider_id == "gemini" and any(m.name is not None for m in request.messages):
+        # H02: Gemini (native or OpenAI-compatible) has no participant name: refused,
+        # never dropped silently.
+        raise UnsupportedCapabilityError()
     if request.uses_tools():
         if target.provider_id != "gemini" and any(
             call.id.startswith("gmc_")
@@ -126,9 +130,13 @@ def enforce_capabilities(settings, registry, target, request, estimator):
             or isinstance(request.tool_choice, NamedToolChoice)
         ):
             raise UnsupportedCapabilityError()
+        if request.parallel_tool_calls is not None and target.provider_id != "gemini":
+            # Forwarded verbatim: the operator must list it as supported by the endpoint.
+            # Gemini has no such field: ``False`` is enforced by the gateway only.
+            supplied.add("parallel_tool_calls")
         requirements = (
             (history, "tool_history"),
-            (multiple, "multiple_tool_calls"),
+            (multiple or request.parallel_tool_calls is True, "multiple_tool_calls"),
             (request.tool_choice == "required", "required_tool_selection"),
             (isinstance(request.tool_choice, NamedToolChoice), "named_tool_selection"),
         )
@@ -146,6 +154,15 @@ def enforce_capabilities(settings, registry, target, request, estimator):
             or target.provider_id not in {"groq", "openrouter"}
             or getattr(model.upstream_capabilities, feature) is not True
             or getattr(model.gateway_capabilities, feature) is not True
+            or (
+                # H02: a JSON answer after a completed tool history (no tools declared:
+                # enforced by the contract) needs an explicit assertion for this target.
+                request.uses_tools()
+                and not all(
+                    c.json_after_tool_history is True
+                    for c in (model.upstream_capabilities, model.gateway_capabilities)
+                )
+            )
         ):
             raise UnsupportedCapabilityError()
     if request.stream:

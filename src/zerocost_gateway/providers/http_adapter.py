@@ -76,6 +76,8 @@ class HTTPProvider:
                     if hasattr(request.tool_choice, "model_dump")
                     else request.tool_choice
                 )
+            if request.parallel_tool_calls is not None and self.provider_id != "gemini":
+                body["parallel_tool_calls"] = request.parallel_tool_calls
         if request.response_format is not None:
             body["response_format"] = request.response_format.upstream()
         if self.provider_id == "openrouter":

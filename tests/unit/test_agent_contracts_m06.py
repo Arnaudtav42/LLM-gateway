@@ -50,7 +50,11 @@ def test_token_limit_alias_and_ambiguous_values():
             ]
         },
         {"tools": [TOOL] * 17},
-        {"parallel_tool_calls": True},
+        # H02: ``parallel_tool_calls`` is a strict boolean that requires declared tools
+        # (``True`` itself is now valid; its target checks live in security/dispatch).
+        {"parallel_tool_calls": 1},
+        {"parallel_tool_calls": "false"},
+        {"parallel_tool_calls": False, "tools": None},
         {"tool_choice": {"type": "function", "function": {"name": "not-defined"}}},
         {"messages": [{"role": "tool", "tool_call_id": "missing", "content": "x"}]},
         {"messages": [{"role": "assistant", "tool_calls": [CALL]}]},

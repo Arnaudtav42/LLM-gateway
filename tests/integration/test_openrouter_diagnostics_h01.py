@@ -1,9 +1,9 @@
-"""H01 OpenRouter ``invalid_tool_call``: which validation rule refuses each response shape.
+"""H01/H02 OpenRouter ``invalid_tool_call``: which validation rule refuses each shape.
 
-Today every malformed tool call yields the same sanitized reason (``invalid_tool_call``).
-Each case below also records the exact rule in ``ToolCall`` that refuses it, which is the
-mapping a bounded H02 diagnostic code would expose. Nothing is accepted that was refused
-before, and no argument, prompt or reasoning text reaches the log.
+H01 recorded the exact ``ToolCall`` rule behind each refused shape. H02 exposes it as a
+closed, sanitized ``detail`` code (``TOOL_CALL_DETAILS``) beside the unchanged reason.
+Nothing is accepted that was refused before, accounting stays UNKNOWN, and no argument,
+tool name, prompt or reasoning text reaches the log.
 """
 
 import json
@@ -16,6 +16,7 @@ from agent_harness.upstream import ScriptedModel, Turn
 from pydantic import ValidationError
 
 from zerocost_gateway.domain.contracts import ToolCall
+from zerocost_gateway.providers.litellm_adapter import TOOL_CALL_DETAILS
 
 SECRET_ARGUMENT = "synthetic-argument-marker"
 
@@ -37,53 +38,76 @@ def call(**changes):
 _DROP = object()
 LONG = json.dumps({"record_id": "rec-001", "note": SECRET_ARGUMENT + "x" * 16400})
 
-# name -> (tool_calls value, expected gateway reason, expected ToolCall rule or None)
+# name -> (tool_calls value, gateway reason, ToolCall rule or None, H02 detail code or None)
 CASES = {
-    "extra_index_key": ([call(index=0)], "invalid_tool_call", ("extra_forbidden", ("index",))),
+    "extra_index_key": (
+        [call(index=0)],
+        "invalid_tool_call",
+        ("extra_forbidden", ("index",)),
+        "call_unexpected_field",
+    ),
     "extra_function_key": (
         [call(function={"parsed": {}})],
         "invalid_tool_call",
         ("extra_forbidden", ("function", "parsed")),
+        "function_unexpected_field",
     ),
     "arguments_object_not_string": (
         [call(function={"arguments": {"record_id": "rec-001"}})],
         "invalid_tool_call",
         ("string_type", ("function", "arguments")),
+        "arguments_not_string",
     ),
     "arguments_empty_string": (
         [call(function={"arguments": ""})],
         "invalid_tool_call",
         ("value_error", ("function",)),
+        "arguments_not_json",
     ),
     "arguments_not_json": (
         [call(function={"arguments": SECRET_ARGUMENT})],
         "invalid_tool_call",
         ("value_error", ("function",)),
+        "arguments_not_json",
     ),
     "arguments_json_array": (
         [call(function={"arguments": "[1]"})],
         "invalid_tool_call",
         ("value_error", ("function",)),
+        "arguments_not_object",
     ),
     "arguments_too_long": (
         [call(function={"arguments": LONG})],
         "invalid_tool_call",
         ("string_too_long", ("function", "arguments")),
+        "arguments_too_long",
     ),
-    "missing_id": ([call(id=_DROP)], "invalid_tool_call", ("missing", ("id",))),
-    "empty_id": ([call(id="")], "invalid_tool_call", ("string_too_short", ("id",))),
-    "id_too_long": ([call(id="c" * 129)], "invalid_tool_call", ("string_too_long", ("id",))),
-    "type_not_function": ([call(type="tool")], "invalid_tool_call", ("literal_error", ("type",))),
+    "missing_id": ([call(id=_DROP)], "invalid_tool_call", ("missing", ("id",)), "id_missing"),
+    "empty_id": ([call(id="")], "invalid_tool_call", ("string_too_short", ("id",)), "id_empty"),
+    "id_too_long": (
+        [call(id="c" * 129)],
+        "invalid_tool_call",
+        ("string_too_long", ("id",)),
+        "id_too_long",
+    ),
+    "type_not_function": (
+        [call(type="tool")],
+        "invalid_tool_call",
+        ("literal_error", ("type",)),
+        "type_not_function",
+    ),
     "name_with_dot": (
         [call(function={"name": "tools.lookup_record"})],
         "invalid_tool_call",
         ("string_pattern_mismatch", ("function", "name")),
+        "name_invalid",
     ),
-    "tool_calls_not_a_list": ({"0": call()}, "invalid_tool_call", None),
-    "duplicate_ids": ([call(), call()], "duplicate_tool_call_id", None),
+    "tool_calls_not_a_list": ({"0": call()}, "invalid_tool_call", None, "tool_calls_not_list"),
+    "duplicate_ids": ([call(), call()], "duplicate_tool_call_id", None, None),
     "seventeen_calls": (
         [call(id=f"call_{n}") for n in range(17)],
         "too_many_tool_calls",
+        None,
         None,
     ),
 }
@@ -92,7 +116,7 @@ CASES = {
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", sorted(CASES))
 async def test_invalid_tool_call_shapes(registry_data, verified_settings, case, caplog):
-    raw_calls, reason, rule = CASES[case]
+    raw_calls, reason, rule, detail = CASES[case]
     gw.configure(
         registry_data, "openrouter", ("tool_calling", "tool_history", "multiple_tool_calls")
     )
@@ -117,9 +141,11 @@ async def test_invalid_tool_call_shapes(registry_data, verified_settings, case, 
     events = [json.loads(record.getMessage()) for record in caplog.records]
     assert len(events) == 1
     assert events[0]["reason"] == reason and events[0]["upstream_status"] == 200
-    assert events[0]["accounting"] == "unknown" and events[0]["detail"] is None
+    assert events[0]["accounting"] == "unknown" and events[0]["detail"] == detail
+    assert detail is None or detail in TOOL_CALL_DETAILS
     assert gateway.states() == {"UNKNOWN": 1}
     assert SECRET_ARGUMENT not in caplog.text and SECRET_ARGUMENT not in response.text
+    assert "tools.lookup_record" not in caplog.text
     if rule is not None:
         with pytest.raises(ValidationError) as caught:
             ToolCall.model_validate(raw_calls[0])

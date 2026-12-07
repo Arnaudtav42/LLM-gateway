@@ -237,7 +237,7 @@ async def test_documented_tool_shape_two_turn_workflow_and_outbound_body(
             ),
             "invalid_tool_call",
             200,
-            None,
+            "call_unexpected_field",  # H02: sanitized ToolCall rule code
             ("UNKNOWN", 0),
         ),
         (
@@ -253,7 +253,7 @@ async def test_documented_tool_shape_two_turn_workflow_and_outbound_body(
             ),
             "invalid_tool_call",
             200,
-            None,
+            "arguments_not_json",  # H02: sanitized ToolCall rule code
             ("UNKNOWN", 0),
         ),
         (

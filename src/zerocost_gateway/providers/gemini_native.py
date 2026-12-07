@@ -20,6 +20,7 @@ from zerocost_gateway.domain.errors import (
 )
 from zerocost_gateway.providers.bounded import BoundedTransport, ResponseRefused
 from zerocost_gateway.providers.http_adapter import HTTPProvider
+from zerocost_gateway.providers.litellm_adapter import ResponseShapeError
 
 
 class GeminiNativeProvider(HTTPProvider):
@@ -43,6 +44,7 @@ class GeminiNativeProvider(HTTPProvider):
         self.max_request_bytes = max_request_bytes
         self._body = None
         self._pending = None
+        self._no_continuation = False
         self._slot = None
         self._native_checks = []
 
@@ -205,6 +207,9 @@ class GeminiNativeProvider(HTTPProvider):
             raise ProviderResponseError()
         try:
             return self._normalize(response.json(), request)
+        except ResponseShapeError as exc:
+            # H02: a sanitized, closed reason code instead of ``unspecified``.
+            raise ProviderResponseError(exc.reason, 200, exc.detail) from None
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
             raise ProviderResponseError() from None
 
@@ -213,6 +218,7 @@ class GeminiNativeProvider(HTTPProvider):
         if not isinstance(candidates, list) or len(candidates) != 1:
             raise ValueError
         candidate = candidates[0]
+        reason = candidate.get("finishReason")
         native_content = candidate["content"]
         if (
             not isinstance(native_content, dict)
@@ -220,8 +226,12 @@ class GeminiNativeProvider(HTTPProvider):
             or native_content.get("role", "model") != "model"
         ):
             raise ValueError
-        parts = native_content["parts"]
-        if not isinstance(parts, list) or not 1 <= len(parts) <= 32:
+        # H02: a token-limit stop may carry no parts at all (for example when reasoning used
+        # the whole budget). Only then is an absent ``parts`` read as an empty answer.
+        parts = native_content.get("parts", [] if reason == "MAX_TOKENS" else None)
+        if parts is None or parts == [] and reason != "MAX_TOKENS":
+            raise ResponseShapeError("missing_content")
+        if not isinstance(parts, list) or len(parts) > 32:
             raise ValueError
         text, calls, seen_native_ids = [], [], set()
         first_function = None
@@ -291,8 +301,12 @@ class GeminiNativeProvider(HTTPProvider):
                     }
                 )
                 calls.append(call)
-        if len(calls) > 16 or (len(calls) > 1 and not self.multiple):
-            raise ValueError
+        if len(calls) > 16:
+            raise ResponseShapeError("too_many_tool_calls")
+        if len(calls) > 1 and not self.multiple:
+            # The target does not assert multiple calls, or the client sent
+            # ``parallel_tool_calls: false`` (Gemini has no field to forward it).
+            raise ResponseShapeError("unexpected_parallel_tool_calls")
         if calls and (
             self.signature_policy == "required" and not first_function.get("thoughtSignature")
         ):
@@ -304,16 +318,18 @@ class GeminiNativeProvider(HTTPProvider):
             )
         ):
             raise ValueError
-        reason = candidate.get("finishReason")
         if reason == "STOP":
             finish = "tool_calls" if calls else "stop"
         elif reason == "MAX_TOKENS" and not calls:
             finish = "length"
+        elif reason == "MAX_TOKENS":
+            # A truncated function call is never returned as an executable call.
+            raise ResponseShapeError("finish_reason_mismatch", "length")
         else:
-            raise ValueError
+            raise ResponseShapeError("unsupported_finish_reason")
         content = "".join(text) or None
-        if not content and not calls:
-            raise ValueError
+        if not content and not calls and finish != "length":
+            raise ResponseShapeError("missing_content")
         usage = None
         if data.get("usageMetadata") is not None:
             raw = data["usageMetadata"]
@@ -341,6 +357,14 @@ class GeminiNativeProvider(HTTPProvider):
                 and prompt + output + thoughts == total
             ):
                 usage = TokenUsage(prompt, output + thoughts, total)
+        if not content and not calls:
+            # H02 (H01 N2): a valid token-limit stop with no visible text. Nothing is
+            # fabricated and nothing is stored: a client cannot send an empty assistant
+            # message back, so no continuation can ever be needed for it.
+            self._pending, self._no_continuation = None, True
+            return CompletionResult(
+                "chatcmpl-" + uuid.uuid4().hex, int(time.time()), None, finish, usage
+            )
         assistant = ChatMessage(role="assistant", content=content, tool_calls=list(calls) or None)
         self._pending = (assistant, parts)
         return CompletionResult(
@@ -353,6 +377,9 @@ class GeminiNativeProvider(HTTPProvider):
         )
 
     def commit(self, request):
+        if self._pending is None and self._no_continuation:
+            self.release_slot()
+            return
         if self._pending is None:
             raise ContinuationError()
         assistant, parts = self._pending

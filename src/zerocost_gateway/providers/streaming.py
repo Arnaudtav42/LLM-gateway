@@ -160,6 +160,8 @@ class StreamingProvider:
                 if hasattr(request.tool_choice, "model_dump")
                 else request.tool_choice
             )
+        if request.parallel_tool_calls is not None and self.provider_id != "gemini":
+            body["parallel_tool_calls"] = request.parallel_tool_calls
         include_usage = bool(request.stream_options and request.stream_options.include_usage)
         # Gemini's OpenAI-compatible endpoint documents `stream_options.include_usage` and
         # reported no usage without it (live, M06-V §25). Accounting needs usage, so the

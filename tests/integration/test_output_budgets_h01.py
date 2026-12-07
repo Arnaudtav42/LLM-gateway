@@ -100,20 +100,21 @@ async def test_reasoning_consumes_the_whole_budget(
 
 
 @pytest.mark.asyncio
-@pytest.mark.baseline_refusal
-async def test_gemini_max_tokens_without_text_is_refused(registry_data, verified_settings):
-    """Current behaviour: native ``MAX_TOKENS`` with no visible text is a 502 and UNKNOWN.
+async def test_gemini_max_tokens_without_text_is_length(registry_data, verified_settings):
+    """H02 (H01 N2): native ``MAX_TOKENS`` with no visible text is a valid ``length`` stop.
 
-    The OpenAI-compatible path accepts the same situation as ``finish_reason: length``
-    and commits its usage (M06 GPT-OSS fix); the native Gemini parser requires text or a
-    call (``providers/gemini_native.py``). H02 candidate: align, keeping usage validation.
+    Aligned with the OpenAI-compatible path: empty content, valid usage reconciled
+    (COMMITTED), nothing fabricated and no continuation stored. The full matrix
+    (missing usage, truncated call, malformed shapes) is in ``test_agent_compat_h02.py``.
     """
     gateway = build(
         registry_data, verified_settings, "gemini", [Turn(text="", finish="MAX_TOKENS")]
     )
     status, data = await post(gateway, {"model": "m-one", "messages": USER, "max_tokens": 16})
-    assert status == 502 and data["error"]["code"] == "provider_response"
-    assert gateway.states() == {"UNKNOWN": 1}
+    assert status == 200 and data["choices"][0]["finish_reason"] == "length"
+    assert not data["choices"][0]["message"].get("content")
+    assert gateway.states() == {"COMMITTED": 1}
+    assert gateway.service.continuations._entries == {}
 
 
 @pytest.mark.asyncio

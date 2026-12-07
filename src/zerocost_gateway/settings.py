@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     max_tool_arguments_bytes: int = Field(default=16384, ge=1, le=16384)
     max_tool_result_bytes: int = Field(default=65536, ge=1, le=65536)
     provider_timeout_seconds: float = Field(default=30.0, gt=0, le=120, allow_inf_nan=False)
+    # H02: operator-only bounds of the process-local Gemini continuation store. A longer
+    # lifetime keeps native model parts (which may contain sensitive context) in memory
+    # longer. The per-entry limit stays 64 KiB; 256 entries hold at most 16 MiB of payload.
+    gemini_continuation_ttl_seconds: int = Field(default=600, ge=60, le=1800)
+    gemini_continuation_max_entries: int = Field(default=128, ge=1, le=256)
     registry_file: str | None = None
     quota_policy_file: str | None = None
     quota_database: str = "data/quotas.sqlite3"

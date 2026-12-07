@@ -134,7 +134,10 @@ class CompletionService:
         self.stream_transport = stream_transport
         from zerocost_gateway.providers.gemini_continuation import ContinuationStore
 
-        self.continuations = ContinuationStore()
+        self.continuations = ContinuationStore(
+            max_entries=settings.gemini_continuation_max_entries,
+            ttl=settings.gemini_continuation_ttl_seconds,
+        )
         self._client_identity_key = secrets.token_bytes(32)
         self._quota_init_lock = threading.Lock()
         self._quota_manager = None
@@ -903,7 +906,8 @@ class CompletionService:
                 all(
                     c.multiple_tool_calls is True
                     for c in (model.upstream_capabilities, model.gateway_capabilities)
-                ),
+                )
+                and request.parallel_tool_calls is not False,
                 reasoning_exclude=model.openrouter_reasoning == "exclude",
             )
         elif self.provider_factory is not None:
@@ -935,7 +939,8 @@ class CompletionService:
                 (target.id, target_binding.target_fingerprint),
                 model.gemini_signature_policy,
                 model.upstream_capabilities.multiple_tool_calls is True
-                and model.gateway_capabilities.multiple_tool_calls is True,
+                and model.gateway_capabilities.multiple_tool_calls is True
+                and request.parallel_tool_calls is not False,
                 self.settings.max_request_bytes,
             )
             provider.prepare(request)
@@ -1406,7 +1411,9 @@ class CompletionService:
             ):
                 raise ProviderResponseError("post_check_tool_calls")
             if len(result.tool_calls) > 1:
-                if self.registry is None:
+                # H02: an explicit ``parallel_tool_calls: false`` is enforced here on every
+                # path, whether or not the provider received the field (usage is kept).
+                if self.registry is None or request.parallel_tool_calls is False:
                     raise ProviderResponseError("post_check_tool_calls")
                 model = self.registry.get_model(target.model_id)
                 if not all(

@@ -22,7 +22,8 @@ class Turn:
     ``finish`` overrides the finish reason. ``raw_message`` and ``raw_calls`` replace the
     generated message or tool-call objects verbatim (malformed-response scenarios).
     ``fault`` is one of ``timeout``, ``http_429``, ``http_500``, ``http_404``,
-    ``malformed_json`` or ``hang`` (waits until cancelled).
+    ``malformed_json`` or ``hang`` (waits until cancelled). ``raw_response`` (H02) replaces
+    the whole JSON response body verbatim.
     """
 
     calls: tuple = ()
@@ -32,6 +33,7 @@ class Turn:
     raw_calls: list | None = None
     fault: str | None = None
     extra_message_fields: dict = field(default_factory=dict)
+    raw_response: dict | None = None
 
 
 def tool_turn(*calls):
@@ -91,6 +93,8 @@ class ScriptedModel:
             return httpx.Response(status, json={"error": {"message": "synthetic"}})
         if turn.fault == "malformed_json":
             return httpx.Response(200, content=b"{not json", headers={"content-type": "json"})
+        if turn.raw_response is not None:
+            return httpx.Response(200, json=turn.raw_response)
         usage = synthetic_usage(len(request.content), self.completion_tokens)
         if self.wire == "gemini":
             return httpx.Response(200, json=self._gemini(index, turn, usage))

@@ -42,7 +42,9 @@ models:
   # gateway_capabilities only after confirming it in official documentation:
   # tool_calling, tool_history, multiple_tool_calls, named_tool_selection,
   # required_tool_selection, streaming, tool_call_streaming, stream_usage,
-  # json_output, json_schema_output. Gemini continuation additionally needs
+  # json_output, json_schema_output (H02, Groq/OpenRouter only:
+  # json_after_tool_history; supported_parameters may list parallel_tool_calls).
+  # Gemini continuation additionally needs
   # gemini_signature_policy: required|optional (see docs/decisions/010).
   - id: owner-groq-model
     provider_id: groq
