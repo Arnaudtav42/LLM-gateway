@@ -220,8 +220,9 @@ How Docker Desktop on macOS maps bind-mount ownership is **NOT VERIFIED**. H04 s
 
 | Item | Status |
 | --- | --- |
-| Commands in section 2 | Prepared, **NOT VERIFIED** (H04) |
+| Commands in section 2 | **OBSERVED (container), H04**: executed in automated form by [`tests/container_rehearsal/run_rehearsal.sh`](../../tests/container_rehearsal/run_rehearsal.sh), with added resource bounds and an instrumented test-only image; see the [H04 report](H04_VALIDATION_REPORT.md) |
 | Loopback, `X-Forwarded-For` and bridge-address denial with the rehearsal registry | OFFLINE (in-process test) |
 | Ledger files and WAL mode at startup with the rehearsal registry | OFFLINE (in-process test) |
-| Mount-point creation under `--read-only` for `/app/config` | NOT VERIFIED (H04) |
-| Client image build (needs network) | NOT VERIFIED (H04) |
+| Mount-point creation under `--read-only` for `/app/config` | OBSERVED (container), H04: works; `/app/config` is read-only inside the container |
+| Client image build (needs network) | OBSERVED, H04: built with [`Dockerfile.client`](../../tests/container_rehearsal/Dockerfile.client) |
+| Bind mount vs named volume on Docker Desktop | OBSERVED, H04: both work between containers; the named volume is recommended ([H04 report, section 10](H04_VALIDATION_REPORT.md#10-proposed-owner-ledger-migration-procedure-not-executed-for-separate-approval)) |

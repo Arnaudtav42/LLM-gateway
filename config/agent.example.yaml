@@ -84,6 +84,10 @@ quota_scopes:
   - {id: agent-groq-scope, provider_id: groq, scope_type: account, entity_ids: [agent-groq-account]}
   - {id: agent-gemini-scope, provider_id: gemini, scope_type: project, entity_ids: [agent-gemini-project]}
   - {id: agent-openrouter-scope, provider_id: openrouter, scope_type: account, entity_ids: [agent-openrouter-account]}
+  # Gemini continuation guard scope: the continuation store is one per gateway process and
+  # shared by EVERY Gemini target, account, credential and alias, so its guard must sit on
+  # a provider-wide scope listed by every Gemini target (H04 report section 7).
+  - {id: agent-gemini-guard-scope, provider_id: gemini, scope_type: provider, entity_ids: [gemini]}
 
 quota_limits:
   # LOCAL HACKATHON BUDGET (source: local): deliberately small caps chosen by the
@@ -97,10 +101,12 @@ quota_limits:
   - {id: agent-groq-tokens-day, scope_id: agent-groq-scope, metric: TOKENS, capacity: 400000, window: {type: rolling, duration_seconds: 86400}, accounting_basis: actual, source: local, allow_estimates: true, enabled: false}
   - {id: agent-gemini-concurrency, scope_id: agent-gemini-scope, metric: CONCURRENT_REQUESTS, capacity: 2, window: {type: concurrent}, accounting_basis: actual, source: local, enabled: false}
   - {id: agent-gemini-requests-minute, scope_id: agent-gemini-scope, metric: REQUESTS, capacity: 10, window: {type: rolling, duration_seconds: 60}, accounting_basis: actual, source: local, enabled: false}
-  # Continuation guard: at most 240 Gemini requests per 1800 s keeps the in-memory
-  # store (1800 s, 256 entries, one entry per successful answer) from ever filling.
-  # Keep capacity <= max_entries minus the concurrency cap, with the window = TTL.
-  - {id: agent-gemini-continuation-guard, scope_id: agent-gemini-scope, metric: REQUESTS, capacity: 240, window: {type: rolling, duration_seconds: 1800}, accounting_basis: actual, source: local, enabled: false}
+  # Continuation guard: at most 240 Gemini requests per 1860 s bounds the in-memory store
+  # (1800 s, 256 entries, one entry per successful answer). Window = store lifetime +
+  # routing deadline; capacity <= max_entries - 16 for continuation slots held by requests
+  # not yet reserved. It holds only while the wall and monotonic clocks advance together:
+  # restart the gateway after a host sleep or clock jump (H04 report section 7).
+  - {id: agent-gemini-continuation-guard, scope_id: agent-gemini-guard-scope, metric: REQUESTS, capacity: 240, window: {type: rolling, duration_seconds: 1860}, accounting_basis: actual, source: local, enabled: false}
   - {id: agent-gemini-tokens-day, scope_id: agent-gemini-scope, metric: TOKENS, capacity: 200000, window: {type: rolling, duration_seconds: 86400}, accounting_basis: actual, source: local, allow_estimates: true, enabled: false}
   - {id: agent-openrouter-requests-day, scope_id: agent-openrouter-scope, metric: REQUESTS, capacity: 20, window: {type: rolling, duration_seconds: 86400}, accounting_basis: actual, source: local, enabled: false}
   - {id: agent-openrouter-tokens-day, scope_id: agent-openrouter-scope, metric: TOKENS, capacity: 40000, window: {type: rolling, duration_seconds: 86400}, accounting_basis: actual, source: local, allow_estimates: true, enabled: false}
@@ -117,7 +123,7 @@ targets:
   # Physical aliases. Every turn after the first of a tool conversation must use one
   # of these (tool history is refused on virtual aliases).
   - {id: agent-groq-target, provider_id: groq, model_id: agent-groq-model, account_id: agent-groq-account, credential_id: agent-groq-key, quota_scope_ids: [agent-groq-scope], quota_scopes_verified: false, priority: 90, public_model_alias: agent-groq, verification_evidence_id: agent-groq-evidence, enabled: false}
-  - {id: agent-gemini-target, provider_id: gemini, model_id: agent-gemini-model, account_id: agent-gemini-account, project_id: agent-gemini-project, credential_id: agent-gemini-key, quota_scope_ids: [agent-gemini-scope], quota_scopes_verified: false, priority: 60, public_model_alias: agent-gemini, verification_evidence_id: agent-gemini-evidence, enabled: false}
+  - {id: agent-gemini-target, provider_id: gemini, model_id: agent-gemini-model, account_id: agent-gemini-account, project_id: agent-gemini-project, credential_id: agent-gemini-key, quota_scope_ids: [agent-gemini-scope, agent-gemini-guard-scope], quota_scopes_verified: false, priority: 60, public_model_alias: agent-gemini, verification_evidence_id: agent-gemini-evidence, enabled: false}
   - {id: agent-openrouter-target, provider_id: openrouter, model_id: agent-openrouter-model, account_id: agent-openrouter-account, credential_id: agent-openrouter-key, quota_scope_ids: [agent-openrouter-scope], quota_scopes_verified: false, priority: 40, public_model_alias: agent-openrouter, verification_evidence_id: agent-openrouter-evidence, openrouter_provider: replace/with-verified-endpoint, enabled: false}
 
 routing_profiles:

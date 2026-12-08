@@ -5,6 +5,12 @@
 ## 1. Preconditions
 
 - **H04 passed.** The gateway runs in the hardened container through `local_server`. Clients run in the trusted client container with `--network container:<gateway>` (see [H04_REHEARSAL.md](H04_REHEARSAL.md)).
+- **H04 readiness steps done** (H04 report, [section 11](H04_VALIDATION_REPORT.md#11-exact-h05-preparation-commands)). Each step has its own owner authorization:
+  - the exact image was rebuilt and re-scanned (A2);
+  - the ledger is in one authoritative volume (A3, [section 10](H04_VALIDATION_REPORT.md#10-proposed-owner-ledger-migration-procedure-not-executed-for-separate-approval));
+  - stage 0 passed without inference (A5).
+- **Structured outputs on Groq.** LiteLLM's bundled model map reports `supports_response_schema` True for the exact Groq model (check A1). Otherwise skip stages 3 and 4: see findings F1 and F3 in the H04 report.
+- **Gemini guard.** The continuation guard is on a `provider`-type scope listed by every Gemini target, with window 1860 s and capacity 240. Restart the gateway after any host sleep (H04 report, section 7).
 - **Evidence is fresh.** Free-tier, billing and pricing evidence was re-verified **on the day**, for each provider used: `verified_at`, `expires_at` at most 24 hours later, and `pricing_verified_at`. Expired or stale attestations are never extended without re-verifying. If any evidence would expire during a stage, stop before that stage.
 - **Ledger backed up.** The owner's existing quota ledger was backed up with every gateway stopped, and is reused: no new database, no reset.
 - **Limits decided.** Local limits were decided before the first request (limits freeze on first use). They must admit each stage's **peak** reservation below (section 2) times the concurrency, which is 1 throughout this plan.

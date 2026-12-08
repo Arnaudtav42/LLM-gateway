@@ -127,10 +127,16 @@ Anything above these limits is refused before dispatch with 403 `zero_cost_polic
 - each task finished within **20 minutes**, which leaves a 10-minute margin;
 - tool results of at most **2 KiB** each, and at most **2048** output tokens per Gemini turn, to keep the per-entry size low.
 
-**Continuation guard.** Add the existing rolling `REQUESTS` limit for the Gemini scope (`agent-gemini-continuation-guard` in the example):
-- window = the store lifetime;
-- capacity ≤ `max_entries` − the concurrency cap (for example 240 per 1800 s);
-- the quota then refuses the request with 429 `local_quota_exhausted` **before** dispatch, so the store can never fill (tested).
+**Continuation guard.** Add a rolling `REQUESTS` limit (`agent-gemini-continuation-guard` in the example):
+- on a **`provider`-type scope** that every Gemini target lists. The store is shared by all Gemini targets, accounts, credentials and aliases of one gateway process; an `account` scope covers only that account's targets;
+- window = the store lifetime **plus** the routing deadline (1860 s for 1800 s): the ledger finalizes a request just before its entry is written;
+- capacity ≤ `max_entries` − 16 (for example 240 for 256), leaving room for continuation slots taken by requests that have not reserved quota yet;
+- the quota then refuses the request with 429 `local_quota_exhausted` **before** dispatch.
+
+**What the guard does not cover** (tested in H04):
+- a forward jump of the wall clock (for example after a laptop sleep with Docker Desktop) releases the guard before the entries expire. Restart the gateway after a host sleep: a restart empties the store and active Gemini tasks must start again;
+- nothing checks that the guard still matches the continuation settings. Re-derive it whenever `ZEROCOST_GEMINI_CONTINUATION_*` changes, and remember that a used limit cannot be modified (add a new, stricter one instead);
+- more than 16 Gemini requests arriving at the same moment can still exhaust continuation slots transiently (refused before dispatch, not charged).
 
 Size every other Gemini limit from your own quota, not from this guide.
 

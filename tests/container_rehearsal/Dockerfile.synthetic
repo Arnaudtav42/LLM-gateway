@@ -1,0 +1,10 @@
+# TEST-ONLY instrumented image for the H04 container rehearsal. Never published, never
+# used live. It adds a read-only /opt/rehearsal layer (the synthetic harness and the
+# instrumented server) on top of the UNCHANGED production image; the production image
+# itself contains no test hook. Built by run_rehearsal.sh from a minimal temporary context.
+ARG BASE
+FROM ${BASE}
+COPY agent_harness/ /opt/rehearsal/agent_harness/
+COPY synthetic_server.py agent.h05-candidates.example.yaml /opt/rehearsal/
+LABEL org.zerocost.h04.instrumented="test-only"
+CMD ["python", "/opt/rehearsal/synthetic_server.py"]
