@@ -38,6 +38,8 @@ class ZeroCostPolicyError(GatewayError):
             "unsafe_request_bounds",
             "dispatch_denied",
             "outbound_destination_denied",
+            # H04.1: the exact outbound request was refused before durable dispatch.
+            "outbound_request_denied",
         }
         self.reason = reason if reason in allowed else "dispatch_denied"
 

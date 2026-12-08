@@ -1,9 +1,10 @@
 """Groq adapter; LiteLLM is loaded lazily after policy checks."""
 
+import hashlib
 import json
 import logging
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
@@ -22,6 +23,7 @@ from zerocost_gateway.domain.errors import (
     ProviderResponseError,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    ZeroCostPolicyError,
 )
 from zerocost_gateway.providers.bounded import BoundedTransport, ResponseRefused
 from zerocost_gateway.providers.groq_reasoning import groq_reasoning_controls
@@ -36,21 +38,70 @@ class LiteLLMProvider:
         self.timeout = timeout
         self.transport = transport
 
-    async def complete(
+    async def authorize_outbound(
         self, request: CompletionRequest, target: RoutingTarget, credential: str
+    ) -> "AuthorizedOutbound":
+        """H04.1: build and authorize the exact outbound request before durable dispatch.
+
+        LiteLLM transforms the request (for example, a ``json_schema`` response format can
+        be rewritten into a forced tool call for a model its bundled map does not list as
+        supporting response schemas). This preflight runs that transformation with a
+        handler that has **no transport and no HTTP client**: no provider request can be
+        attempted in this phase, whatever LiteLLM does. The captured request must pass the
+        same outbound check as at dispatch; otherwise ``ZeroCostPolicyError`` is raised while
+        the reservation is still RESERVED, so the caller releases it through the ledger's
+        normal RESERVED -> RELEASED transition. Only digests of the authorized URL, body and
+        headers are kept; ``complete`` then sends a request only if it is byte-identical.
+        """
+        if target.provider_id != "groq":
+            raise ProviderUnavailableError()
+        if not isinstance(credential, str) or not credential.strip():
+            raise ProviderAuthenticationError()
+        litellm, async_handler = _load_litellm()
+        kwargs, controls = self._kwargs(request, credential)
+        model = self.provider_model
+
+        class PreflightHandler(async_handler):
+            def __init__(self):
+                # Deliberately no ``super().__init__()``, no ``client`` and no
+                # ``http_client``: any attempt to send fails before reaching a socket.
+                self.calls = 0
+                self.authorized = None
+
+            async def post(self, url, data=None, headers=None, timeout=None, **kwargs):
+                self.calls += 1
+                if self.calls == 1 and _outbound_authorized(
+                    url, data, headers, request, credential, model, controls
+                ):
+                    self.authorized = AuthorizedOutbound.of(url, data, headers)
+                raise _PreflightComplete()
+
+        handler = PreflightHandler()
+        kwargs["client"] = handler
+        try:
+            await litellm.acompletion(**kwargs)
+        except Exception:
+            pass  # LiteLLM wraps the sentinel; the handler's own state is authoritative.
+        if handler.calls != 1 or handler.authorized is None:
+            raise ZeroCostPolicyError("outbound_request_denied")
+        return handler.authorized
+
+    async def complete(
+        self,
+        request: CompletionRequest,
+        target: RoutingTarget,
+        credential: str,
+        authorized: "AuthorizedOutbound | None" = None,
     ) -> CompletionResult:
         if target.provider_id != "groq":
             raise ProviderUnavailableError()
         if not isinstance(credential, str) or not credential.strip():
             raise ProviderAuthenticationError()
-        # Avoid automatic .env discovery and remote pricing-map fetch on first import.
-        os.environ["LITELLM_MODE"] = "PRODUCTION"
-        os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
-        os.environ["LITELLM_TELEMETRY"] = "False"
-        import litellm
-        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+        litellm, async_handler = _load_litellm()
+        kwargs, controls = self._kwargs(request, credential)
+        self_model = self.provider_model
 
-        class SingleAttemptHandler(AsyncHTTPHandler):
+        class SingleAttemptHandler(async_handler):
             def __init__(self, client):
                 self.http_client = client
                 self.calls = 0
@@ -63,63 +114,16 @@ class LiteLLMProvider:
 
             async def post(self, url, data=None, headers=None, timeout=None, **kwargs):
                 self.calls += 1
-                if self.calls != 1 or url != GROQ_ENDPOINT + "/chat/completions":
+                # Final outbound check at the dispatch boundary: the full request check
+                # again and, when preflighted (H04.1), byte-identity with what was authorized.
+                if (
+                    self.calls != 1
+                    or not _outbound_authorized(
+                        url, data, headers, request, credential, self_model, controls
+                    )
+                    or (authorized is not None and not authorized.matches(url, data, headers))
+                ):
                     raise RuntimeError("Provider request denied")
-                try:
-                    payload = json.loads(data)
-                    safe_headers = {str(k).lower(): v for k, v in (headers or {}).items()}
-                    allowed = {"authorization", "content-type", "accept", "user-agent"}
-                    fields = {
-                        "model",
-                        "messages",
-                        "max_tokens",
-                        "stream",
-                        "temperature",
-                        "top_p",
-                        "stop",
-                        "tools",
-                        "tool_choice",
-                        "parallel_tool_calls",
-                        "response_format",
-                    } | set(controls)
-                    if not (
-                        set(safe_headers) <= allowed
-                        and safe_headers.get("authorization") == f"Bearer {credential}"
-                        and isinstance(payload, dict)
-                        and set(payload) <= fields
-                        and payload.get("model") == self_model.removeprefix("groq/")
-                        and _canonical_messages(payload.get("messages"))
-                        == _canonical_messages([m.upstream() for m in request.messages])
-                        and payload.get("max_tokens") == request.max_tokens
-                        and payload.get("stream", False) is False
-                        and all(
-                            payload.get(key) == getattr(request, key)
-                            for key in ("temperature", "top_p", "stop")
-                        )
-                        and payload.get("tools")
-                        == (
-                            [t.model_dump(exclude_none=True) for t in request.tools]
-                            if request.tools
-                            else None
-                        )
-                        and payload.get("tool_choice")
-                        == (
-                            request.tool_choice.model_dump()
-                            if hasattr(request.tool_choice, "model_dump")
-                            else request.tool_choice
-                        )
-                        and payload.get("parallel_tool_calls") == request.parallel_tool_calls
-                        and payload.get("response_format")
-                        == (request.response_format.upstream() if request.response_format else None)
-                        # Gateway-fixed provider controls: exactly these keys and values.
-                        and all(
-                            key in payload and payload[key] is value
-                            for key, value in controls.items()
-                        )
-                    ):
-                        raise ValueError
-                except (TypeError, ValueError, AttributeError):
-                    raise RuntimeError("Provider request denied") from None
                 try:
                     response = await self.http_client.post(
                         url, content=data, headers=headers, timeout=timeout
@@ -160,54 +164,6 @@ class LiteLLMProvider:
                     )
                 return response
 
-        litellm.telemetry = False
-        litellm.turn_off_message_logging = True
-        litellm.set_verbose = False
-        litellm.suppress_debug_info = True
-        litellm.callbacks = []
-        litellm.input_callback = []
-        litellm.success_callback = []
-        litellm.failure_callback = []
-        litellm.service_callback = []
-        litellm.audit_log_callbacks = []
-        litellm._async_input_callback = []
-        litellm._async_success_callback = []
-        litellm._async_failure_callback = []
-        litellm.log_raw_request_response = False
-        for logger_name in ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router"):
-            logging.getLogger(logger_name).disabled = True
-        kwargs: dict[str, Any] = {
-            "model": self.provider_model,
-            "messages": [m.upstream() for m in request.messages],
-            "api_key": credential,
-            "api_base": GROQ_ENDPOINT,
-            "headers": {"Content-Type": "application/json"},
-            "timeout": self.timeout,
-            "num_retries": 0,
-            "max_retries": 0,
-            "stream": False,
-            "max_tokens": request.max_tokens,
-        }
-        for name in ("temperature", "top_p", "stop"):
-            value = getattr(request, name)
-            if value is not None:
-                kwargs[name] = value
-        if request.tools:
-            kwargs["tools"] = [t.model_dump(exclude_none=True) for t in request.tools]
-        if request.tool_choice is not None:
-            kwargs["tool_choice"] = (
-                request.tool_choice.model_dump()
-                if hasattr(request.tool_choice, "model_dump")
-                else request.tool_choice
-            )
-        if request.parallel_tool_calls is not None:
-            kwargs["parallel_tool_calls"] = request.parallel_tool_calls
-        if request.response_format is not None:
-            kwargs["response_format"] = request.response_format.upstream()
-        self_model = self.provider_model
-        controls = groq_reasoning_controls("groq", self_model.removeprefix("groq/"))
-        if controls:
-            kwargs["extra_body"] = dict(controls)
         handler = None
         try:
             async with httpx.AsyncClient(
@@ -249,6 +205,162 @@ class LiteLLMProvider:
             )
         except (KeyError, IndexError, TypeError, ValueError, AttributeError):
             raise ProviderResponseError() from None
+
+    def _kwargs(self, request: CompletionRequest, credential: str):
+        """The LiteLLM call arguments, built identically for preflight and dispatch."""
+        kwargs: dict[str, Any] = {
+            "model": self.provider_model,
+            "messages": [m.upstream() for m in request.messages],
+            "api_key": credential,
+            "api_base": GROQ_ENDPOINT,
+            "headers": {"Content-Type": "application/json"},
+            "timeout": self.timeout,
+            "num_retries": 0,
+            "max_retries": 0,
+            "stream": False,
+            "max_tokens": request.max_tokens,
+        }
+        for name in ("temperature", "top_p", "stop"):
+            value = getattr(request, name)
+            if value is not None:
+                kwargs[name] = value
+        if request.tools:
+            kwargs["tools"] = [t.model_dump(exclude_none=True) for t in request.tools]
+        if request.tool_choice is not None:
+            kwargs["tool_choice"] = (
+                request.tool_choice.model_dump()
+                if hasattr(request.tool_choice, "model_dump")
+                else request.tool_choice
+            )
+        if request.parallel_tool_calls is not None:
+            kwargs["parallel_tool_calls"] = request.parallel_tool_calls
+        if request.response_format is not None:
+            kwargs["response_format"] = request.response_format.upstream()
+        controls = groq_reasoning_controls("groq", self.provider_model.removeprefix("groq/"))
+        if controls:
+            kwargs["extra_body"] = dict(controls)
+        return kwargs, controls
+
+
+class _PreflightComplete(Exception):
+    """Ends the LiteLLM preflight at its first send attempt; never leaves the adapter."""
+
+
+def _digest(value) -> bytes:
+    if isinstance(value, str):
+        value = value.encode()
+    if not isinstance(value, bytes):
+        raise TypeError("unsupported request body")
+    return hashlib.sha256(value).digest()
+
+
+def _headers_digest(headers) -> bytes:
+    items = sorted((str(k).lower(), str(v)) for k, v in (headers or {}).items())
+    return hashlib.sha256(json.dumps(items, separators=(",", ":")).encode()).digest()
+
+
+@dataclass(frozen=True)
+class AuthorizedOutbound:
+    """Digests of one authorized outbound request (no body, header or key is retained)."""
+
+    url: str
+    body_digest: bytes
+    headers_digest: bytes
+
+    @classmethod
+    def of(cls, url, data, headers) -> "AuthorizedOutbound":
+        return cls(url, _digest(data), _headers_digest(headers))
+
+    def matches(self, url, data, headers) -> bool:
+        try:
+            return (
+                url == self.url
+                and _digest(data) == self.body_digest
+                and _headers_digest(headers) == self.headers_digest
+            )
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+
+def _load_litellm():
+    """Import LiteLLM with every network-, logging- and callback-related default off."""
+    # Avoid automatic .env discovery and remote pricing-map fetch on first import.
+    os.environ["LITELLM_MODE"] = "PRODUCTION"
+    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    os.environ["LITELLM_TELEMETRY"] = "False"
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    litellm.telemetry = False
+    litellm.turn_off_message_logging = True
+    litellm.set_verbose = False
+    litellm.suppress_debug_info = True
+    litellm.callbacks = []
+    litellm.input_callback = []
+    litellm.success_callback = []
+    litellm.failure_callback = []
+    litellm.service_callback = []
+    litellm.audit_log_callbacks = []
+    litellm._async_input_callback = []
+    litellm._async_success_callback = []
+    litellm._async_failure_callback = []
+    litellm.log_raw_request_response = False
+    for logger_name in ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router"):
+        logging.getLogger(logger_name).disabled = True
+    return litellm, AsyncHTTPHandler
+
+
+def _outbound_authorized(url, data, headers, request, credential, model, controls) -> bool:
+    """The outbound request check: exact endpoint, headers and fields of the request."""
+    if url != GROQ_ENDPOINT + "/chat/completions":
+        return False
+    try:
+        payload = json.loads(data)
+        safe_headers = {str(k).lower(): v for k, v in (headers or {}).items()}
+        allowed = {"authorization", "content-type", "accept", "user-agent"}
+        fields = {
+            "model",
+            "messages",
+            "max_tokens",
+            "stream",
+            "temperature",
+            "top_p",
+            "stop",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "response_format",
+        } | set(controls)
+        return bool(
+            set(safe_headers) <= allowed
+            and safe_headers.get("authorization") == f"Bearer {credential}"
+            and isinstance(payload, dict)
+            and set(payload) <= fields
+            and payload.get("model") == model.removeprefix("groq/")
+            and _canonical_messages(payload.get("messages"))
+            == _canonical_messages([m.upstream() for m in request.messages])
+            and payload.get("max_tokens") == request.max_tokens
+            and payload.get("stream", False) is False
+            and all(
+                payload.get(key) == getattr(request, key)
+                for key in ("temperature", "top_p", "stop")
+            )
+            and payload.get("tools")
+            == ([t.model_dump(exclude_none=True) for t in request.tools] if request.tools else None)
+            and payload.get("tool_choice")
+            == (
+                request.tool_choice.model_dump()
+                if hasattr(request.tool_choice, "model_dump")
+                else request.tool_choice
+            )
+            and payload.get("parallel_tool_calls") == request.parallel_tool_calls
+            and payload.get("response_format")
+            == (request.response_format.upstream() if request.response_format else None)
+            # Gateway-fixed provider controls: exactly these keys and values.
+            and all(key in payload and payload[key] is value for key, value in controls.items())
+        )
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 def _canonical_messages(messages):

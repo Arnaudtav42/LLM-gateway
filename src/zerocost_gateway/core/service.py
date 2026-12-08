@@ -60,6 +60,7 @@ from zerocost_gateway.domain.errors import (
 )
 from zerocost_gateway.observability.metrics import Metrics
 from zerocost_gateway.providers.base import LLMProvider
+from zerocost_gateway.providers.litellm_adapter import LiteLLMProvider
 from zerocost_gateway.quotas.manager import manager_for, target_scopes
 from zerocost_gateway.routing.models import ExecutionAttempt
 from zerocost_gateway.routing.planner import RoutingPlanner
@@ -1285,6 +1286,13 @@ class CompletionService:
             await self._quota("cooldown", manager.repository.check_cooldowns, scopes)
             credential = resolve()
             current_limits, demand = recheck()
+            # H04.1: an adapter that transforms requests builds and authorizes the exact
+            # outbound request now, while the reservation is still RESERVED. Its preflight
+            # has no transport, so a refusal here proves that no provider request was
+            # attempted, and the reservation is released below (RESERVED -> RELEASED).
+            outbound = None
+            if isinstance(provider, LiteLLMProvider):
+                outbound = await provider.authorize_outbound(request, route or target, credential)
             if deadline_at is not None and self._clock() >= deadline_at:
                 raise RoutingBudgetError()
             await self._quota(
@@ -1333,7 +1341,12 @@ class CompletionService:
             raise RoutingBudgetError()
         started = time.monotonic()
         try:
-            result = await provider.complete(request, route or target, credential)
+            if outbound is not None:
+                result = await provider.complete(
+                    request, route or target, credential, authorized=outbound
+                )
+            else:
+                result = await provider.complete(request, route or target, credential)
         except BaseException as exc:
             self.metrics.provider_attempt(
                 target.provider_id, self._attempt_outcome(exc), time.monotonic() - started

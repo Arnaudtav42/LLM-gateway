@@ -281,7 +281,10 @@ log "3 credential isolation scans"
         echo "layers $image: $n"
     done
     echo "outputs: $(grep -rl h04sentinel "$OUT" | wc -l | tr -d ' ') file(s)"
-    echo "tracked files: $(git grep -l h04sentinel -- . | wc -l | tr -d ' ') file(s)"
+    # Tracked files name the sentinel *prefix* (this script, the H04 report): search for
+    # this run's exact random values instead (H04.1 fix; the prefix check gave a false match).
+    echo "tracked files: $(git grep -lF -e "$ZEROCOST_GATEWAY_API_KEY" -e "$ZC_H04_GROQ" \
+        -e "$ZC_H04_GEMINI" -e "$ZC_H04_OPENROUTER" -- . | wc -l | tr -d ' ') file(s)"
 } >"$OUT/credential_isolation.txt"
 ! grep -qE '^(history|layers) .*: [1-9]' "$OUT/credential_isolation.txt" || fail "sentinel in an image"
 grep -q "outputs: 0 file(s)" "$OUT/credential_isolation.txt" || fail "sentinel in outputs"
