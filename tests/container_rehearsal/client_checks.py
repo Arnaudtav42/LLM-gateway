@@ -8,7 +8,8 @@ tokens) and every SDK uses ``max_retries=0``. Tools are the fictional allowliste
 Usage: ``python client_checks.py production`` (production image: plain HTTP checks only)
 or ``python client_checks.py instrumented`` (synthetic upstreams: every client and
 scenario), or ``python client_checks.py hang`` / ``after_restart``. The gateway key is
-read from ``H04_GATEWAY_KEY``. One line per check: ``CHECK <name>: PASS|FAIL (...)``.
+read from ``H04_GATEWAY_KEY``; ``H05_EXPECTED_ALIASES`` names the aliases stage 0
+expects (H05.0). One line per check: ``CHECK <name>: PASS|FAIL (...)``.
 """
 
 import asyncio
@@ -28,6 +29,10 @@ KEY = os.environ["H04_GATEWAY_KEY"]
 AUTH = {"Authorization": f"Bearer {KEY}"}
 MAX_TOKENS = 512
 MAX_RESULT_BYTES = 2048
+# H05 stage 0 sets the aliases its registry enables (comma-separated); default: rehearsal.
+EXPECTED_ALIASES = set(
+    os.environ.get("H05_EXPECTED_ALIASES", "agent-groq,agent-gemini,agent-openrouter").split(",")
+)
 FAILED = []
 
 
@@ -79,9 +84,16 @@ def listening_on_loopback_only():
 # -- production image: plain HTTP boundary checks -------------------------------------------
 def production_checks():
     listeners, v6 = listening_on_loopback_only()
+    # On a user-defined Docker network, Docker's embedded DNS resolver also listens in the
+    # namespace on 127.0.0.11 (a random port; not the gateway). The gateway's port must be
+    # bound to 127.0.0.1 only, and every listener must be on a loopback address (H05.0).
+    gateway = [entry for entry in listeners if entry[1] == 8000]
+    others = [entry for entry in listeners if entry[1] != 8000]
     check(
         "bind_loopback_only",
-        listeners == [("127.0.0.1", 8000)] and not v6,
+        gateway == [("127.0.0.1", 8000)]
+        and all(address == "127.0.0.11" for address, _ in others)
+        and not v6,
         listeners=listeners,
         tcp6=len(v6),
     )
@@ -91,7 +103,7 @@ def production_checks():
     ids = sorted(m["id"] for m in (body or {}).get("data", []))
     check(
         "models_loopback_owner_attested",
-        status == 200 and {"agent-groq", "agent-gemini", "agent-openrouter"} <= set(ids),
+        status == 200 and EXPECTED_ALIASES <= set(ids),
         aliases=ids,
     )
     status, body = http("GET", "/v1/models", {**AUTH, "X-Forwarded-For": "127.0.0.1"})
@@ -121,7 +133,8 @@ def production_checks():
     foreign = []
     for pid in pids:
         try:
-            if b"ZC_H04_" in Path(f"/proc/{pid}/environ").read_bytes():
+            # Any gateway or provider variable name (rehearsal ZC_H04_*, live ZC_*_KEY).
+            if any(m in Path(f"/proc/{pid}/environ").read_bytes() for m in (b"ZC_", b"ZEROCOST_")):
                 foreign.append(pid)
         except OSError:
             pass

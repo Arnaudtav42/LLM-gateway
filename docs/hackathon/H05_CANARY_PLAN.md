@@ -1,4 +1,4 @@
-# H05 bounded live canary plan (revised in H03, H04 and H04.1)
+# H05 bounded live canary plan (revised in H03, H04, H04.1 and H05.0)
 
 **Owner-operated. Not executed. H05 needs explicit owner authorization.** This plan replaces the scenario table in section 8 of the H00 report. That section's preconditions and data-collection list still apply. The rules below take precedence.
 
@@ -27,6 +27,8 @@
 
 Run the stages in this order. A stage starts only if every earlier stage passed or was explicitly skipped.
 
+**First live canary (H05.0).** Stages 1 and 2 together are the first live canary: at most **4** inference requests, executed with the exact commands of [H05.0 report section 9](H05_0_READINESS_REPORT.md#9-exact-first-canary-execution-instructions-prepared-not-executed). Every later stage needs a separate review of the first canary's results and its own owner authorization. The planned stages now total 46 requests; the hard cap stays **48**, the first four included.
+
 **Reading the budget columns.** The figures come from the gateway's estimator, measured on the H01 synthetic paths:
 - reserved input is about 1.31–1.42 tokens per byte, plus the full `max_tokens`;
 - real prompts with longer instructions reserve more.
@@ -36,8 +38,8 @@ The caps are **planning ceilings**: if a reconciled reservation exceeds its stag
 | Stage | Scenario | Max requests | Max reserved tokens: stage total (single peak) | `max_tokens` per request | Required capabilities | Expected accounting |
 | --- | --- | --- | --- | --- | --- | --- |
 | **0** | Readiness without inference (section 2.1) | 0 | 0 | — | — | No reservation |
-| **1** | Groq short tool loop: OpenAI SDK, `agent-groq`, 2 tool rounds then a final answer | 3 | 15,000 (5,000) | 1,024 | `tool_calling`, `tool_history` (LIVE) | 3 COMMITTED |
-| **2** | Gemini short tool loop: native continuation, `agent-gemini`, 2 rounds then a final answer | 3 | 15,000 (5,000) | 1,024 | `tool_calling`, `tool_history`, `gemini_signature_policy: required` (LIVE) | 3 COMMITTED |
+| **1** | **First live canary, part 1 (H05.0):** Groq two-request tool exchange: OpenAI SDK, `agent-groq`, 1 tool round then a final answer ([`canary_first.py`](../../tests/container_rehearsal/canary_first.py)) | 2 | 10,000 (5,000) | 1,024 | `tool_calling`, `tool_history` (LIVE) | 2 COMMITTED |
+| **2** | **First live canary, part 2 (H05.0):** Gemini two-request tool exchange: native continuation, `agent-gemini`, 1 tool round then a final answer, only after part 1 passed and was reviewed | 2 | 10,000 (5,000) | 1,024 | `tool_calling`, `tool_history`, `gemini_signature_policy: required` (LIVE) | 2 COMMITTED |
 | **3** | Groq structured answer after tool history: 1 tool round, then a flat strict `json_schema` answer with the history and no `tools`, then the same with `json_object` | 4 | 20,000 (5,000) | 1,024 | + `json_output`, `json_schema_output`, `json_after_tool_history` (candidate) | 4 COMMITTED |
 | **4** | Nested and optional schemas on Groq: one schema with local `$defs`, one with a nullable `anyOf` field; each is asked once without history and once after 1 tool round | 6 | 25,000 (5,000) | 1,024 | as stage 3 | 6 COMMITTED |
 | **5** | Real frameworks (client image): a LangGraph 3-turn loop on `agent-groq`, then `with_structured_output(..., method="json_schema", strict=True)` (1 request); a LangChain 3-turn loop on `agent-gemini` | 7 | 35,000 (5,000) | 1,024 | stages 1–3 | 7 COMMITTED |
