@@ -7,6 +7,7 @@
 - The future local limits are approved: **400 requests and 150,000 tokens per rolling 24 h**. The migration itself is **not executed** yet.
 - No Groq inference until the migration has completed successfully.
 - The H05.2 live stages (section 4, at most 8 requests) are prepared but **not yet authorized**.
+- **If the Gemini steps of the [H05.3 plan](H05_3_GEMINI_PLAN.md) run first,** T3 must derive from the Gemini registry (`$REG_GEMINI`), which is then the registry last used. Deriving from the Stage D registry makes the gateway refuse to start (H05.3 section 3). Gemini rows younger than 24 h stay in the ledger; only the Groq rows are pruned.
 
 Every command is owner-operated.
 
@@ -42,8 +43,9 @@ Every command is owner-operated.
 4. **The pin check runs before the prune.** A start with the raised capacities while old reservations still exist is refused. Hence the order:
    1. a maintenance start with **renewed evidence and unchanged limits** (registry R1), which prunes;
    2. then the raised registry.
-5. **Evidence fields are renewable at any time.** A later `verified_at` is accepted, and the same `verified_at` with a different record is refused (`limit_evidence_not_reverified`). R1, REG_BASE and REG_JSON are therefore built from the same current registry with the **same** verification time V. Their dated limits are identical, so switching between them is accepted. A registry built from R1 at the same V is refused by the renew command itself.
+5. **Evidence fields are renewable at any time.** A later `verified_at` is accepted, and the same `verified_at` with a different record is refused (`limit_evidence_not_reverified`). R1, REG_BASE and REG_JSON are therefore built from the same current registry with the **same** verification time V. Their dated limits are identical, so switching between them is accepted. A registry built from R1 at the same V is refused by the derive command itself.
 6. **Capabilities are not pinned.** The target pin covers identity fields and the scope set, not capabilities, so REG_BASE and REG_JSON can be swapped by a restart.
+7. **Every start checks the pins of every enabled limit of every provider,** including those of disabled targets. Each registry must therefore keep the other providers' limits exactly as last used: derive it from the registry the gateway last used (H05.3 section 3).
 
 **The facts for tomorrow:**
 - the last H05.1 reservation ended at 2026-12-10T16:02:18.678722Z;
@@ -61,17 +63,17 @@ cd "$(git rev-parse --show-toplevel)" && umask 077
 IMAGE=sha256:3e7cb492dcbf8eb75ddf79633ee93c6f3436b33feb966d430464c7074423d934
 VOL=zcgw-owner-ledger
 ls -d "$HOME"/zcgw-private/h05-registry-* | sed "s|$HOME|~|"     # candidates
-REG_DIR="$HOME/zcgw-private/h05-registry-STAGE-D-STAMP"            # the folder the H05.1 gateway used
-test -f "$REG_DIR/registry.yaml" && case "$REG_DIR" in *-r1|*-base|*-json) echo "STOP: not a derived folder";; *) echo "OK: source registry";; esac
+REG_DIR="$HOME/zcgw-private/h05-registry-LAST-USED"               # the registry the gateway last used
+test -f "$REG_DIR/registry.yaml" && case "$REG_DIR" in *-r1|*-base|*-json) echo "STOP: not a Groq-derived folder";; *) echo "OK: source registry";; esac
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 RUN_DIR="$HOME/zcgw-private/h05-2-$STAMP"; mkdir -m 700 "$RUN_DIR"
 read -rs ZEROCOST_GATEWAY_API_KEY && export ZEROCOST_GATEWAY_API_KEY
 docker ps -a --format '{{.Names}}' | grep -E '^zcgw-h05-' && echo "STOP: stop and remove these containers first" || echo "OK: no H05 container"
 ```
 
-Set `REG_DIR` by hand to the Stage D registry the H05.1 gateway used. Never pick "the latest" folder: after T3 the latest is a derived one. After a WAIT in T4, keep the same terminal. If it was closed, set `IMAGE`, `VOL`, `STAMP`, `RUN_DIR`, `REG_DIR`, `R1`, `REG_BASE`, `REG_JSON` and the key to the same values again and paste the functions; do not rerun T3.
+Set `REG_DIR` by hand to the registry the gateway **last used**: the Stage D registry of H05.1, or `$REG_GEMINI` if H05.3 G6 has run. Never pick "the latest" folder: after T3 the latest is a derived one. After a WAIT in T4, keep the same terminal. If it was closed, set `IMAGE`, `VOL`, `STAMP`, `RUN_DIR`, `REG_DIR`, `R1`, `REG_BASE`, `REG_JSON` and the key to the same values again and paste the functions; do not rerun T3.
 
-Then paste both functions exactly as written:
+Then paste the three functions exactly as written (the same as in the H05.3 plan):
 
 ```sh
 # Read-only snapshot of the live ledger, then one inventory command on the snapshot.
@@ -83,9 +85,10 @@ ledger() {
 }
 # One throw-away gateway pass: start the gateway with the registry in $1 (its startup runs
 # the real pin check and retention cleanup), confirm /v1/models from loopback, stop it, and
-# count the reservations before and after. With "copy" as $3 it works on a tmpfs COPY of
-# the ledger, then runs the read-only doctor on that copy with the registry in $2. With
-# "live" it works on the volume itself. No network and no provider key: nothing can be sent.
+# count the reservations per quota scope before and after. With "copy" as $3 it works on a
+# tmpfs COPY of the ledger, then runs the read-only doctor on that copy with the registry in
+# $2. With "live" it works on the volume itself. No network and no provider key: nothing can
+# be sent.
 gateway_pass() {
   reg="$1"; doc="${2:-$1}"; mode="$3"
   if [ "$mode" = copy ]; then data_mount="$VOL:/app/data:ro"; db=/tmp/copy/quotas.sqlite3
@@ -96,10 +99,11 @@ gateway_pass() {
     -e ZEROCOST_GATEWAY_API_KEY -e ZEROCOST_EXECUTION_MODE=live -e ZEROCOST_LIVE_INFERENCE_ENABLED=true \
     -e ZEROCOST_PAID_FALLBACK_ENABLED=false -e ZEROCOST_VERIFICATION_SOURCE=owner_attested \
     -e ZEROCOST_CACHE_ENABLED=false -e ZEROCOST_STORAGE_ENABLED=false -e ZEROCOST_MAX_OUTPUT_TOKENS=1024 \
+    -e ZEROCOST_GEMINI_CONTINUATION_TTL_SECONDS=1800 -e ZEROCOST_GEMINI_CONTINUATION_MAX_ENTRIES=256 \
     -e ZEROCOST_QUOTA_DATABASE="$db" -e MODE="$mode" \
     --entrypoint sh "$IMAGE" -c '
       cat > /tmp/inv.py; count() { python /tmp/inv.py snapshot "$ZEROCOST_QUOTA_DATABASE" /tmp/c$1.sqlite3 >/dev/null &&
-        python /tmp/inv.py recent /tmp/c$1.sqlite3 --count 1000 | python -c "import json,sys; r=json.load(sys.stdin); print(len(r), sorted({x[\"state\"] for x in r}))"; }
+        python /tmp/inv.py recent /tmp/c$1.sqlite3 --count 1000 | python -c "import collections, json, sys; r = json.load(sys.stdin); print(len(r), sorted({x[\"state\"] for x in r}), dict(collections.Counter(next(iter(x[\"entries\"]), \"? @ none\").split(\" @ \")[1] for x in r)))"; }
       if [ "$MODE" = copy ]; then mkdir /tmp/copy && python /tmp/inv.py snapshot /app/data/quotas.sqlite3 "$ZEROCOST_QUOTA_DATABASE" >/dev/null || exit 1; fi
       echo "reservations before: $(count 1)"
       ZEROCOST_REGISTRY_FILE=/r1/registry.yaml python -m zerocost_gateway.local_server >/tmp/log 2>&1 & pid=$!
@@ -119,26 +123,33 @@ print(\"models listed:\", [m[\"id\"] for m in json.load(urllib.request.urlopen(r
       if [ "$MODE" = copy ]; then ZEROCOST_REGISTRY_FILE=/r2/registry.yaml python -m zerocost_gateway.doctor; echo "doctor exit: $?"; fi
     ' < scripts/ledger_inventory.py
 }
+# Read-only doctor on the live volume with the registry folder in $1 (read-write mount only
+# so SQLite can open a ledger last used in WAL mode; the doctor opens it read-only).
+doctor() {
+  docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --cap-drop ALL \
+    --security-opt no-new-privileges --user 10001:999 -v "$VOL":/app/data -v "$1":/app/config:ro \
+    -e ZEROCOST_GATEWAY_API_KEY -e ZEROCOST_EXECUTION_MODE=live -e ZEROCOST_LIVE_INFERENCE_ENABLED=true \
+    -e ZEROCOST_PAID_FALLBACK_ENABLED=false -e ZEROCOST_VERIFICATION_SOURCE=owner_attested \
+    -e ZEROCOST_CACHE_ENABLED=false -e ZEROCOST_STORAGE_ENABLED=false \
+    -e ZEROCOST_REGISTRY_FILE=/app/config/registry.yaml -e ZEROCOST_MAX_OUTPUT_TOKENS=1024 \
+    -e ZEROCOST_GEMINI_CONTINUATION_TTL_SECONDS=1800 -e ZEROCOST_GEMINI_CONTINUATION_MAX_ENTRIES=256 \
+    --entrypoint python "$IMAGE" -m zerocost_gateway.doctor
+}
 ```
 
-`models listed: []` is expected: there is no provider key, so no alias is offered. The doctor function is defined in T7.
+`models listed: []` is expected: there is no provider key, so no alias is offered. Reservations are counted per quota scope.
 
 **T1. Current state and retention (read-only, informational)**
 
 ```sh
-.venv-local/bin/python -c '
-import sys, yaml
-limits = yaml.safe_load(open(sys.argv[1]))["quota_limits"]
-spans = [l["window"].get("duration_seconds") or 259200 for l in limits]
-print("limits:", len(limits), "| retention R seconds:", max(spans),
-      "| non-rolling windows:", sum(1 for l in limits if l["window"]["type"] != "rolling"))' "$REG_DIR/registry.yaml"
+.venv-local/bin/python scripts/h05_registry.py show "$REG_DIR/registry.yaml" | tee "$RUN_DIR/t1-show.txt"
 ledger recent --hash-ids --count 50 > "$RUN_DIR/t1-recent.json"
 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(len(r), "reservations | states:", sorted({x["state"] for x in r}), "| slots held:", sum(x["holding_concurrency_slot"] for x in r), "| latest end:", max((x["ended"] or x["created"] for x in r), default=None))' "$RUN_DIR/t1-recent.json"
 ```
 
 **Expected:**
-- `limits: 15 | retention R seconds: 86400 | non-rolling windows: 0`;
-- 2 reservations, `['COMMITTED']`, 0 slots held, latest end `2026-12-10T16:02:18+00:00`.
+- `limits: 15 | retention R seconds: 86400 | non-rolling windows: 0` and `providers sharing a quota scope: none`;
+- 2 reservations, `['COMMITTED']`, 0 slots held, latest end `2026-12-10T16:02:18+00:00`. If the H05.3 canary ran, 4 reservations, and the latest end is the canary's; T4 decides per scope.
 
 **If R is 259200** (a calendar window exists), the earliest prune is 72 h after the last reservation, at **2026-12-13T16:02:18Z**. Stop here and report. Running the hackathon on the current 20 / 20,000 limits or waiting is an owner decision, and no replacement identity is created.
 
@@ -165,116 +176,38 @@ Same checks as Stage C, recording the exact UTC second V:
 | REG_JSON | renewed to V | 400 / 150,000 | `json_output`, `json_schema_output` | H05.2 day (stage C) |
 
 ```sh
-GROQ_PAYMENT_METHOD=none
 GROQ_VERIFIED_AT="2026-12-11THH:MM:SS+00:00"          # V, from T2
-GROQ_LIMITS_REFERENCE="private-groq-console-limits-$(date -u +%Y%m%d)"
 R1="$HOME/zcgw-private/h05-registry-$STAMP-r1"; REG_BASE="$HOME/zcgw-private/h05-registry-$STAMP-base"
 REG_JSON="$HOME/zcgw-private/h05-registry-$STAMP-json"
 mkdir -m 700 "$R1" "$REG_BASE" "$REG_JSON"
-cat > "$HOME/zcgw-private/renew-$STAMP.py" <<'PY'
-import copy, os, sys
-from datetime import datetime, timedelta, timezone
-import yaml
-
-src, out = sys.argv[1], sys.argv[2]
-if os.environ.get("GROQ_PAYMENT_METHOD") != "none":
-    sys.exit("STOP: set GROQ_PAYMENT_METHOD=none only after confirming it in the Groq console")
-verified = datetime.fromisoformat(os.environ["GROQ_VERIFIED_AT"])
-if verified.utcoffset() != timedelta(0) or verified > datetime.now(timezone.utc):
-    sys.exit("STOP: GROQ_VERIFIED_AT must be a past UTC time with +00:00")
-expires = verified + timedelta(hours=24)
-limit_ref = os.environ["GROQ_LIMITS_REFERENCE"]
-new_requests = os.environ.get("MIGRATE_LOCAL_REQUESTS")
-new_tokens = os.environ.get("MIGRATE_LOCAL_TOKENS")
-declare_json = os.environ.get("DECLARE_GROQ_JSON_SCHEMA") == "yes"
-ts = lambda v: v if isinstance(v, datetime) else datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-
-old = yaml.safe_load(open(src))
-new = copy.deepcopy(old)
-targets = [t for t in new["targets"] if t.get("enabled")]
-if [(t["provider_id"], t["public_model_alias"]) for t in targets] != [("groq", "agent-groq")]:
-    sys.exit("STOP: the source registry must enable exactly one target: groq agent-groq")
-target = targets[0]
-evidence = next(e for e in new["verification_evidence"] if e["id"] == target["verification_evidence_id"])
-if verified <= ts(evidence["verified_at"]):
-    sys.exit("STOP: GROQ_VERIFIED_AT must be later than the current evidence")
-model = next(m for m in new["models"] if m["id"] == target["model_id"])
-scopes = set(target["quota_scope_ids"])
-
-evidence.update(verified_at=verified.isoformat(), expires_at=expires.isoformat())
-model["pricing_verified_at"] = verified.isoformat()
-if declare_json:  # H05.2 only: JSON output WITHOUT tool history; json_after_tool_history stays off
-    for caps in ("upstream_capabilities", "gateway_capabilities"):
-        model[caps] = {**model[caps], "json_output": True, "json_schema_output": True}
-renewed, migrated = 0, []
-for limit in new["quota_limits"]:
-    if limit["scope_id"] not in scopes:
-        continue
-    if limit.get("verified_at") is not None:
-        limit.update(verified_at=verified.isoformat(), expires_at=expires.isoformat(), source_reference=limit_ref)
-        renewed += 1
-    elif limit.get("source") == "local" and limit["window"] == {"type": "rolling", "duration_seconds": 86400}:
-        value = {"REQUESTS": new_requests, "TOKENS": new_tokens}.get(limit["metric"])
-        if value is not None:
-            value, ceiling = int(value), {"REQUESTS": 1000, "TOKENS": 200000}[limit["metric"]]
-            if not 0 < value <= ceiling:
-                sys.exit(f"STOP: {limit['metric']} capacity must be between 1 and the provider's {ceiling}")
-            migrated.append((limit["metric"], limit["capacity"], value))
-            limit["capacity"] = value
-
-# Guard: nothing else changed. Mask only the fields this command may change, then compare.
-def masked(config):
-    c = copy.deepcopy(config)
-    for e in c["verification_evidence"]:
-        if e["id"] == evidence["id"]:
-            e.pop("verified_at"); e.pop("expires_at")
-    for m in c["models"]:
-        if m["id"] == model["id"]:
-            m.pop("pricing_verified_at", None)
-            for caps in ("upstream_capabilities", "gateway_capabilities"):
-                for k in ("json_output", "json_schema_output"):
-                    m[caps].pop(k, None)
-    for l in c["quota_limits"]:
-        if l["scope_id"] in scopes:
-            dated = l.get("verified_at") is not None
-            for k in ("verified_at", "expires_at", "source_reference"):
-                l.pop(k, None)
-            if (not dated and l.get("source") == "local" and l.get("metric") in ("REQUESTS", "TOKENS")
-                    and l.get("window") == {"type": "rolling", "duration_seconds": 86400}):
-                l.pop("capacity", None)
-    return c
-assert masked(old) == masked(new), "a field outside evidence and the migrated capacities changed"
-
-fd = os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-with os.fdopen(fd, "w") as f:
-    yaml.safe_dump(new, f, sort_keys=False, default_flow_style=None, width=200)
-print("written; enabled:", target["public_model_alias"], "| evidence", verified.isoformat(), "->", expires.isoformat())
-print("groq dated limits renewed:", renewed)
-print("local 24h capacities changed (metric, old, new):", migrated or "none")
-print("groq JSON schema output declared:", declare_json)
-print("everything else: UNCHANGED")
-PY
-renew() {  # $1 = output folder, then optional VAR=value settings
+derive() {  # $1 = output folder, then optional --requests/--tokens/--json
   out="$1"; shift
-  env -i PATH=/usr/bin:/bin GROQ_PAYMENT_METHOD="$GROQ_PAYMENT_METHOD" GROQ_VERIFIED_AT="$GROQ_VERIFIED_AT" \
-    GROQ_LIMITS_REFERENCE="$GROQ_LIMITS_REFERENCE" "$@" \
-    .venv-local/bin/python "$HOME/zcgw-private/renew-$STAMP.py" "$REG_DIR/registry.yaml" "$out/registry.yaml" || echo "STOP"
+  env -i PATH=/usr/bin:/bin PAYMENT_METHOD=none VERIFIED_AT="$GROQ_VERIFIED_AT" \
+    LIMITS_REFERENCE="private-groq-console-limits-$(date -u +%Y%m%d)" \
+    .venv-local/bin/python scripts/h05_registry.py derive "$REG_DIR/registry.yaml" "$out/registry.yaml" --provider groq "$@"
 }
-renew "$R1"
-renew "$REG_BASE" MIGRATE_LOCAL_REQUESTS=400 MIGRATE_LOCAL_TOKENS=150000
-renew "$REG_JSON" MIGRATE_LOCAL_REQUESTS=400 MIGRATE_LOCAL_TOKENS=150000 DECLARE_GROQ_JSON_SCHEMA=yes
+derive "$R1"
+derive "$REG_BASE" --requests 400 --tokens 150000
+derive "$REG_JSON" --requests 400 --tokens 150000 --json
 ```
 
 **Expected, three times:**
-- evidence `V → V + 24 h`;
-- `groq dated limits renewed: 4`;
-- `everything else: UNCHANGED`.
+- `alias: agent-groq`;
+- evidence `V -> V + 24 h`;
+- `dated_limits_renewed: 4`;
+- `other providers, scopes, target and credential identities: UNCHANGED`.
 
-**The capacity line:** `none` for R1; `[('REQUESTS', 20, 400), ('TOKENS', 20000, 150000)]` for the other two. JSON is declared only for REG_JSON.
+**The capacity line:** `local_capacities_changed: none` for R1; `[('REQUESTS', 20, 400), ('TOKENS', 20000, 150000)]` for the other two. The JSON capabilities appear only for REG_JSON.
 
-**Stop on:** `STOP` or an `AssertionError`.
+**Stop on:** any `STOP:` line. Nothing is written then.
 
-The command file and the registries are written to your private folder, never to the repository. The current registry is the source of all three and is not modified.
+[`scripts/h05_registry.py`](../../scripts/h05_registry.py) is tracked and tested (H05.3); it replaces the embedded script of the first version of this plan. It refuses:
+- a V that is not later than the current Groq evidence;
+- a capacity above the provider's daily quota;
+- any change to another provider's definitions, a scope, a target identity or a credential identity;
+- an output the gateway schema rejects.
+
+It disables every target but Groq's and keeps every other provider's limits exactly as in the source. The registries are written to your private folder, never to the repository, and the source is not modified.
 
 **T4. Dry run on a copy (decides READY or WAIT; the volume is not written)**
 
@@ -284,15 +217,17 @@ ledger recent --hash-ids --count 50 | python3 -c 'import json,sys; print("volume
 ```
 
 **READY only if all of these hold:**
-- `reservations before: 2 ['COMMITTED']` and `reservations after:  0 []`;
+- `reservations after:` lists **no Groq scope**: `0 [] {}`, or only the Gemini scope if the H05.3 canary ran less than 24 h earlier;
 - no error line;
 - doctor: `evidence.agent-groq` OK until `V + 24 h`, `quota.agent-groq` OK, `quota.reservations` OK;
-- `quota.limit_evidence` ERROR with exactly 5 not current (the disabled Gemini and OpenRouter limits, as at Stage E);
-- `volume still holds: 2`.
+- `quota.limit_evidence` ERROR with only disabled-target limits not current: 5 without H05.3, or 2 while the H05.3 Gemini evidence is still valid;
+- `volume still holds:` the same count as before the dry run.
 
 **WAIT if:**
-- `reservations after` is not 0;
+- `reservations after` still lists the Groq scope;
 - or the doctor shows `quota.agent-groq ... active_limit_modified`.
+
+**Stop (not WAIT) if:** the gateway does not start (`STOP: gateway not healthy`, `active_limit_modified: <a Gemini limit>`). `REG_DIR` was not the registry last used; see H05.3 section 3.
 
 **On WAIT,** do nothing else and rerun T4 later. R1 stays usable until `V + 24 h`. Observed offline with usage 1 h old: nothing was pruned and the doctor refused the raised registry with `active_limit_modified`.
 
@@ -307,7 +242,7 @@ docker run --rm -i --network none --read-only --tmpfs /tmp:rw,size=64m --cap-dro
 python3 scripts/ledger_inventory.py inventory --stable "$RUN_DIR/quotas-pre-maintenance-$STAMP.backup" > "$RUN_DIR/inventory-pre-maintenance.json"
 ```
 
-**Expected:** `"source_unchanged": true` and `"snapshot_integrity": "ok"`. The backup holds the 2 H05.1 reservations. Keep it with every earlier backup; none is deleted.
+**Expected:** `"source_unchanged": true` and `"snapshot_integrity": "ok"`. The backup holds the 2 H05.1 reservations, plus the H05.3 canary rows if any. Keep it with every earlier backup; none is deleted.
 
 **T6. Maintenance pass on the volume (the only step that changes the ledger)**
 
@@ -317,26 +252,17 @@ ledger recent --hash-ids --count 50 | python3 -c 'import json,sys; print("reserv
 ```
 
 **Expected:**
-- `reservations before: 2 ['COMMITTED']`, then `reservations after:  0 []`;
+- `reservations after:` with no Groq scope, as in T4;
 - no error line;
-- `reservations now: 0`.
+- `reservations now:` 0, or the H05.3 Gemini canary rows.
 
 The pass also records R1's renewed evidence. **Stop if:** anything else appears. The backup of T5 is the record of what was pruned.
 
 **T7. Read-only doctor with REG_BASE and REG_JSON**
 
-The doctor opens SQLite read-only. The volume is mounted read-write only because a ledger last used in WAL mode cannot be opened from a read-only mount. Observed offline: `quota_persistence` with `:ro`.
+`doctor()` is defined in T0. It opens SQLite read-only. The volume is mounted read-write only because a ledger last used in WAL mode cannot be opened from a read-only mount. Observed offline: `quota_persistence` with `:ro`.
 
 ```sh
-doctor() {
-  docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --cap-drop ALL \
-    --security-opt no-new-privileges --user 10001:999 -v "$VOL":/app/data -v "$1":/app/config:ro \
-    -e ZEROCOST_GATEWAY_API_KEY -e ZEROCOST_EXECUTION_MODE=live -e ZEROCOST_LIVE_INFERENCE_ENABLED=true \
-    -e ZEROCOST_PAID_FALLBACK_ENABLED=false -e ZEROCOST_VERIFICATION_SOURCE=owner_attested \
-    -e ZEROCOST_CACHE_ENABLED=false -e ZEROCOST_STORAGE_ENABLED=false \
-    -e ZEROCOST_REGISTRY_FILE=/app/config/registry.yaml -e ZEROCOST_MAX_OUTPUT_TOKENS=1024 \
-    --entrypoint python "$IMAGE" -m zerocost_gateway.doctor
-}
 doctor "$REG_BASE" | tee "$RUN_DIR/t7-doctor-base.txt"
 doctor "$REG_JSON" | grep -E 'Overall|quota.agent-groq|evidence.agent-groq'
 ```
@@ -345,7 +271,7 @@ doctor "$REG_JSON" | grep -E 'Overall|quota.agent-groq|evidence.agent-groq'
 - `evidence.agent-groq` OK until `V + 24 h`;
 - `quota.agent-groq` OK;
 - `quota.reservations` OK;
-- `quota.limit_evidence` ERROR with exactly 5 not current.
+- `quota.limit_evidence` ERROR with only disabled-target limits not current, as in T4.
 
 **Stop if:** `quota.agent-groq` is refused.
 
@@ -370,13 +296,14 @@ Keep `$REG_DIR` and every earlier registry. Never edit a registry in place.
 
 **Procedure** (5–10 minutes, owner only):
 1. Re-verify the console (T2) and note the new V.
-2. Build one registry with `renew <new folder>`, **using the registry currently in use as the source**:
-   - set `REG_DIR` to the registry in use, and pass the same `MIGRATE_LOCAL_*` values it already has (400 / 150,000) and the same JSON choice;
+2. Build one registry with `derive <new folder>` (T3), **using the registry currently in use as the source**:
+   - set `REG_DIR` to the registry in use;
+   - pass the same `--requests 400 --tokens 150000` it already has, and the same `--json` choice;
    - the command refuses a V that is not strictly later than the current evidence.
 3. Run the doctor (T7) on the new folder: `evidence.agent-groq` must be OK until the new expiry.
 4. Restart the gateway at a quiet moment (`docker stop zcgw-h05-gw && docker rm zcgw-h05-gw`, then H05.0 section 9.3 with the new `REG_DIR`). In-flight requests finish or fail closed; a failure during a request is UNKNOWN and stays charged.
 
-**Note on step 2:** the masked-diff guard compares the capacities against the source. Passing the values the source already has changes nothing and prints them as `(metric, 400, 400)`. Leaving them out also changes nothing.
+**Note on step 2:** passing the values the source already has changes nothing and prints them as `(metric, 400, 400)`. Leaving them out also changes nothing.
 
 **Schedule for a 48 h event:** renew about every 20 h, at a fixed quiet time, never at the last minute.
 

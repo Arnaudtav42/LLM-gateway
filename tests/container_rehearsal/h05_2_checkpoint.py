@@ -2,19 +2,22 @@
 
     python3 h05_2_checkpoint.py STAGE.jsonl BEFORE.json AFTER.json
 
-- ``STAGE.jsonl`` is the output of ``h05_2_client.py`` for one stage.
+- ``STAGE.jsonl`` is the output of ``h05_2_client.py`` for one stage, or of
+  ``canary_first.py`` (H05.3; also while it pauses after request 1).
 - ``BEFORE.json`` and ``AFTER.json`` are ``ledger_inventory.py recent --count 50`` taken
   just before and just after that stage (read-only snapshots).
 
 New reservations are the rows of AFTER that BEFORE does not hold (compared as complete
 records; no clock is used). The checkpoint passes only if:
 
-- the client reported ``stage_result`` PASS;
+- the client reported ``stage_result`` PASS (for canary output: every dispatched request
+  reported PASS);
 - the number of new reservations equals the number of requests the client counted as
   dispatched (a client count alone is not proof of dispatch, hence the ledger check);
 - every new reservation is COMMITTED and holds no concurrency slot;
 - in order, each reservation consumed exactly the usage the client saw: 1 on request
-  limits and ``total_tokens`` on token limits;
+  limits, and on token limits the reported ``total_tokens`` (or ``prompt_tokens`` or
+  ``completion_tokens`` for input- or output-token limits);
 - no entry reserved more than 5,000 (the per-request ceiling of the H05.2 plan).
 
 It prints PASS or STOP lines only (no identifiers) and exits 0 on PASS, 1 otherwise.
@@ -52,8 +55,13 @@ def check(stage_lines, before, after):
     problems = []
     records = [json.loads(line) for line in stage_lines if line.strip()]
     summary = next((r for r in records if "stage_result" in r), None)
-    requests = [r for r in records if "request" in r]
-    if summary is None or summary.get("stage_result") != "PASS":
+    # A canary_first.py record with ``sent: false`` was never dispatched.
+    requests = [r for r in records if "request" in r and r.get("sent", True) is not False]
+    if summary is None:  # canary_first.py output (H05.3): every dispatched request must PASS
+        if not requests or any(r.get("result") != "PASS" for r in requests):
+            problems.append("a canary request result is not PASS")
+        summary = {"stage_result": "PASS", "requests_dispatched": len(requests)}
+    if summary.get("stage_result") != "PASS":
         problems.append("client stage_result is not PASS")
     new = new_rows(before, after)
     dispatched = summary.get("requests_dispatched") if summary else None
@@ -67,9 +75,13 @@ def check(stage_lines, before, after):
             problems.append(f"reservation {index}: reserved above {MAX_RESERVED}")
         if index <= len(requests):
             usage = requests[index - 1].get("usage") or {}
-            expected = {1, usage.get("total_tokens")}
+            # Request limits consume 1; token limits consume the reported total (TOKENS), or
+            # the prompt or completion count (INPUT_TOKENS, OUTPUT_TOKENS, as on Gemini).
+            allowed = {1} | {
+                usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            }
             consumed = {entry["consumed"] for entry in row["entries"].values()}
-            if consumed != expected:
+            if None in allowed or 1 not in consumed or not consumed <= allowed:
                 problems.append(f"reservation {index}: consumed does not match reported usage")
     return problems, len(new)
 
