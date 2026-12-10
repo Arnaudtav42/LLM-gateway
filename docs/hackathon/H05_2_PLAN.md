@@ -7,11 +7,11 @@
 - The future local limits are approved: **400 requests and 150,000 tokens per rolling 24 h**. The migration itself is **not executed** yet.
 - No Groq inference until the migration has completed successfully.
 - The H05.2 live stages (section 4, at most 8 requests) are prepared but **not yet authorized**.
-- **If the Gemini steps of the [H05.3 plan](H05_3_GEMINI_PLAN.md) run first,** T3 must derive from the Gemini registry (`$REG_GEMINI`), which is then the registry last used. Deriving from the Stage D registry makes the gateway refuse to start (H05.3 section 3). Gemini rows younger than 24 h stay in the ledger; only the Groq rows are pruned.
+- **H05.3 ran on 2026-12-10** ([report](H05_3_VALIDATION_REPORT.md)): 2 Gemini reservations, COMMITTED, next to the 2 Groq rows; Gemini local limits 240 requests and 500,000 tokens per 24 h. **The Gemini registry is now the registry last used:** T3 derives from it, and every derived registry must keep Gemini's definitions unchanged (checked in T3). Deriving from the Stage D registry makes the gateway refuse to start (H05.3 plan section 3).
 
 Every command is owner-operated.
 
-**Scope:** Groq (`agent-groq`) only. Gemini readiness is a separate checklist (section 6): it is neither enabled nor used. OpenRouter and NVIDIA stay out of scope.
+**Scope:** Groq (`agent-groq`) only. Gemini stays disabled in every H05.2 registry, with its definitions carried unchanged (section 6). OpenRouter and NVIDIA stay out of scope.
 
 ## 1. Quota readiness
 
@@ -63,7 +63,7 @@ cd "$(git rev-parse --show-toplevel)" && umask 077
 IMAGE=sha256:3e7cb492dcbf8eb75ddf79633ee93c6f3436b33feb966d430464c7074423d934
 VOL=zcgw-owner-ledger
 ls -d "$HOME"/zcgw-private/h05-registry-* | sed "s|$HOME|~|"     # candidates
-REG_DIR="$HOME/zcgw-private/h05-registry-LAST-USED"               # the registry the gateway last used
+REG_DIR="$HOME/zcgw-private/h05-registry-LAST-USED"               # the H05.3 Gemini registry (path in your private log)
 test -f "$REG_DIR/registry.yaml" && case "$REG_DIR" in *-r1|*-base|*-json) echo "STOP: not a Groq-derived folder";; *) echo "OK: source registry";; esac
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 RUN_DIR="$HOME/zcgw-private/h05-2-$STAMP"; mkdir -m 700 "$RUN_DIR"
@@ -71,9 +71,9 @@ read -rs ZEROCOST_GATEWAY_API_KEY && export ZEROCOST_GATEWAY_API_KEY
 docker ps -a --format '{{.Names}}' | grep -E '^zcgw-h05-' && echo "STOP: stop and remove these containers first" || echo "OK: no H05 container"
 ```
 
-Set `REG_DIR` by hand to the registry the gateway **last used**: the Stage D registry of H05.1, or `$REG_GEMINI` if H05.3 G6 has run. Never pick "the latest" folder: after T3 the latest is a derived one. After a WAIT in T4, keep the same terminal. If it was closed, set `IMAGE`, `VOL`, `STAMP`, `RUN_DIR`, `REG_DIR`, `R1`, `REG_BASE`, `REG_JSON` and the key to the same values again and paste the functions; do not rerun T3.
+Set `REG_DIR` by hand to the registry the gateway **last used**: the H05.3 Gemini registry, whose path is in your private log. Not the Stage D registry of H05.1. Never pick "the latest" folder: after T3 the latest is a derived one. After a WAIT in T4, keep the same terminal. If it was closed, set `IMAGE`, `VOL`, `STAMP`, `RUN_DIR`, `REG_DIR`, `R1`, `REG_BASE`, `REG_JSON` and the key to the same values again and paste the functions; do not rerun T3.
 
-Then paste the three functions exactly as written (the same as in the H05.3 plan):
+Then paste the functions exactly as written. The first three are the same as in the H05.3 plan; `gemini_defs` and `gemini_same` are new and only read registries:
 
 ```sh
 # Read-only snapshot of the live ledger, then one inventory command on the snapshot.
@@ -135,6 +135,13 @@ doctor() {
     -e ZEROCOST_GEMINI_CONTINUATION_TTL_SECONDS=1800 -e ZEROCOST_GEMINI_CONTINUATION_MAX_ENTRIES=256 \
     --entrypoint python "$IMAGE" -m zerocost_gateway.doctor
 }
+# The Gemini target and its five limits as `show` prints them, without the enabled flag of
+# the target. gemini_same compares two registry folders: Gemini must be carried unchanged.
+gemini_defs() {
+  .venv-local/bin/python scripts/h05_registry.py show "$1/registry.yaml" |
+    grep -E '^  limit [0-9a-f]+ gemini |provider=gemini ' | sed -E 's/ enabled=(True|False) alias=/ alias=/'
+}
+gemini_same() { [ "$(gemini_defs "$1")" = "$(gemini_defs "$2")" ] && echo "GEMINI UNCHANGED: $(gemini_defs "$2" | grep -c limit) limits" || echo "STOP: Gemini definitions differ"; }
 ```
 
 `models listed: []` is expected: there is no provider key, so no alias is offered. Reservations are counted per quota scope.
@@ -149,7 +156,8 @@ python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(len(r), "rese
 
 **Expected:**
 - `limits: 15 | retention R seconds: 86400 | non-rolling windows: 0` and `providers sharing a quota scope: none`;
-- 2 reservations, `['COMMITTED']`, 0 slots held, latest end `2026-12-10T16:02:18+00:00`. If the H05.3 canary ran, 4 reservations, and the latest end is the canary's; T4 decides per scope.
+- the `show` output lists the Gemini target with `alias=agent-gemini`, `enabled=True`, and the Gemini limits `REQUESTS 240` and `TOKENS 500000`; if it does not, `REG_DIR` is not the Gemini registry: stop;
+- 4 reservations, `['COMMITTED']`, 0 slots held: 2 Groq (H05.1) and 2 Gemini (H05.3). The latest end is the Gemini canary's; T4 decides per scope.
 
 **If R is 259200** (a calendar window exists), the earliest prune is 72 h after the last reservation, at **2026-12-13T16:02:18Z**. Stop here and report. Running the hackathon on the current 20 / 20,000 limits or waiting is an owner decision, and no replacement identity is created.
 
@@ -189,6 +197,7 @@ derive() {  # $1 = output folder, then optional --requests/--tokens/--json
 derive "$R1"
 derive "$REG_BASE" --requests 400 --tokens 150000
 derive "$REG_JSON" --requests 400 --tokens 150000 --json
+for r in "$R1" "$REG_BASE" "$REG_JSON"; do gemini_same "$REG_DIR" "$r"; done
 ```
 
 **Expected, three times:**
@@ -199,7 +208,9 @@ derive "$REG_JSON" --requests 400 --tokens 150000 --json
 
 **The capacity line:** `local_capacities_changed: none` for R1; `[('REQUESTS', 20, 400), ('TOKENS', 20000, 150000)]` for the other two. The JSON capabilities appear only for REG_JSON.
 
-**Stop on:** any `STOP:` line. Nothing is written then.
+**Gemini check:** `GEMINI UNCHANGED: 5 limits`, three times. The Gemini target is disabled in the new registries, with the same model, evidence, 240 / 500,000 and the three provider mirrors as in the H05.3 registry.
+
+**Stop on:** any `STOP:` line. For `derive`, nothing is written then. For `gemini_same`, do not use the registries: `REG_DIR` was not the H05.3 registry.
 
 [`scripts/h05_registry.py`](../../scripts/h05_registry.py) is tracked and tested (H05.3); it replaces the embedded script of the first version of this plan. It refuses:
 - a V that is not later than the current Groq evidence;
@@ -217,10 +228,10 @@ ledger recent --hash-ids --count 50 | python3 -c 'import json,sys; print("volume
 ```
 
 **READY only if all of these hold:**
-- `reservations after:` lists **no Groq scope**: `0 [] {}`, or only the Gemini scope if the H05.3 canary ran less than 24 h earlier;
+- `reservations after:` lists **no Groq scope**. Before the Gemini rows are 24 h old: `2 ['COMMITTED'] {'<gemini scope>': 2}` (both Gemini rows kept). Later: `0 [] {}` (both aged out by design; they stay in the backups);
 - no error line;
 - doctor: `evidence.agent-groq` OK until `V + 24 h`, `quota.agent-groq` OK, `quota.reservations` OK;
-- `quota.limit_evidence` ERROR with only disabled-target limits not current: 5 without H05.3, or 2 while the H05.3 Gemini evidence is still valid;
+- `quota.limit_evidence` ERROR with only disabled-target limits not current: 2 (OpenRouter) while the H05.3 Gemini evidence is valid, 5 once it has expired;
 - `volume still holds:` the same count as before the dry run.
 
 **WAIT if:**
@@ -242,7 +253,7 @@ docker run --rm -i --network none --read-only --tmpfs /tmp:rw,size=64m --cap-dro
 python3 scripts/ledger_inventory.py inventory --stable "$RUN_DIR/quotas-pre-maintenance-$STAMP.backup" > "$RUN_DIR/inventory-pre-maintenance.json"
 ```
 
-**Expected:** `"source_unchanged": true` and `"snapshot_integrity": "ok"`. The backup holds the 2 H05.1 reservations, plus the H05.3 canary rows if any. Keep it with every earlier backup; none is deleted.
+**Expected:** `"source_unchanged": true` and `"snapshot_integrity": "ok"`. The backup holds 4 reservations: 2 Groq (H05.1) and 2 Gemini (H05.3). Keep it with every earlier backup; none is deleted.
 
 **T6. Maintenance pass on the volume (the only step that changes the ledger)**
 
@@ -254,7 +265,7 @@ ledger recent --hash-ids --count 50 | python3 -c 'import json,sys; print("reserv
 **Expected:**
 - `reservations after:` with no Groq scope, as in T4;
 - no error line;
-- `reservations now:` 0, or the H05.3 Gemini canary rows.
+- `reservations now:` 2 (the Gemini rows), or 0 if they were already older than 24 h, as in T4.
 
 The pass also records R1's renewed evidence. **Stop if:** anything else appears. The backup of T5 is the record of what was pruned.
 
@@ -378,26 +389,17 @@ A ledger snapshot taken while the gateway writes may be refused (`source changed
 | --- | --- |
 | Now until the migration | **No Groq request.** Every request moves the earliest prune 24 h later |
 | 2026-12-11T15:17:07Z | Current evidence expires. Harmless: no Groq request is planned before T8, and T3 renews it |
+| 24 h after the H05.3 G3 verification time (private log) | Gemini evidence expires: Gemini refused until renewed; `quota.limit_evidence` counts 5. No effect on Groq |
+| 24 h after the last H05.3 reservation ended (private log) | The Gemini rows age out. Run T6 before this time to keep them in the live ledger; after it they stay in the backups only |
 | From about 2026-12-11T16:03Z (if T1 shows R = 86,400) | T0–T4. On READY: T5–T8, then the H05.2 stages if authorized |
 | Every ~20 h afterwards | Evidence renewal (section 3) |
 
 T0–T3 may be done earlier. T4 then simply reports WAIT, and nothing is written.
 
-## 6. Gemini readiness checklist (not enabled; no request)
+## 6. Gemini during H05.2
 
-**Status:** not ready. Nothing in this plan enables Gemini.
+The readiness checklist of the first version of this plan is superseded by the [H05.3 plan](H05_3_GEMINI_PLAN.md) and its [report](H05_3_VALIDATION_REPORT.md).
 
-Every item needs owner evidence before a separate authorization. **Gemini Free use is synthetic private development only,** unless the provider terms explicitly permit broader use. Never expose it to third-party users.
-
-| # | Item | How (owner) | Passes when |
-| --- | --- | --- | --- |
-| 1 | **Console evidence** | Google AI Studio for the M06 project: API key project, plan tier, rate-limit page | The exact UTC second is recorded; the project and key match the registry's account and project |
-| 2 | **Free tier and billing protection** | Cloud billing page of the project | **No billing account linked**, tier "Free". A linked billing account makes the project paid: stop |
-| 3 | **Current model availability** | Model list in AI Studio and the models documentation, for the registry's `external_model_id` | The model is listed for the free tier and is not deprecated. A different model needs a new review; changing the model id breaks the permanent target pin |
-| 4 | **Existing enforcement pins** | T7 doctor with Gemini enabled on a copy registry, read-only | `quota.<gemini alias>` OK with **unchanged** limits. The target's scope set is permanent: no scope can be added |
-| 5 | **Quota mirror** | Console rate limits vs the 3 dated Gemini limits | Every console value ≥ the registry value. The 3 dated limits need renewed evidence (they expired; `quota.limit_evidence` lists them) |
-| 6 | **Continuation store bound** | Registry | The Gemini 24 h request capacity stays ≤ 240, which keeps the continuation store (256 entries, 1,800 s) from being exceeded |
-| 7 | **Native continuation compatibility** | Registry and agent guide section 7 | `gemini_signature_policy: required`. Multi-turn tool calls need the continuation (thought signatures) and must stay on one gateway instance and one alias; a restart or 1,800 s of inactivity ends a task |
-| 8 | **Terms and permitted use** | Gemini API terms and the free-tier data-use terms, read by the owner | The owner records that the use is synthetic private development, accepts that free-tier prompts may be used to improve the provider's products, and that **no real, personal or third-party data** is sent |
-
-**After all eight pass:** a Gemini canary of at most 2 requests, like H05.1, with its own authorization. Gemini quotas are not migrated: its limits stay as they are.
+- **Every H05.2 registry keeps Gemini disabled,** with its definitions exactly as in the H05.3 registry. `derive` refuses other changes, and `gemini_same` (T3) checks the result.
+- **Gemini is not used during H05.2.** Using it later needs a Gemini registry derived from the registry then in use, with renewed evidence, and a restart. One gateway runs one provider: both together is not prepared.
+- **Use rule:** Gemini free tier only for the owner's private development with synthetic data, never reachable by other users.

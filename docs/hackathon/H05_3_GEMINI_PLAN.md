@@ -1,6 +1,6 @@
 # H05.3 — Gemini Operational Readiness
 
-**Status:** PREPARED offline (2026-12-10). Nothing in this plan has been run against owner data, and no Gemini request has been sent. Every command is owner-operated. The canary (G7) needs its own owner authorization.
+**Status:** PREPARED offline (2026-12-10), then **run by the owner on 2026-12-10**: G0–G8 passed and the 2-request canary succeeded. Results: [H05_3_VALIDATION_REPORT.md](H05_3_VALIDATION_REPORT.md). The text below is the plan as prepared, kept for reference. Every command is owner-operated.
 
 **Owner evidence recorded** (console screenshots reviewed by the owner at about 16:50 UTC on 2026-12-10; the screenshots are private and not in the repository):
 
