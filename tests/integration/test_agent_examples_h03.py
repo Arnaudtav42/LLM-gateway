@@ -60,6 +60,21 @@ def test_example_runs_offline_and_passes(name, needs, tmp_path):
     assert result.stdout.startswith(f"{name}: PASS"), result.stdout
 
 
+def test_triage_worker_example_runs_offline_and_passes(tmp_path):
+    # H05.2: the generic application worker, four scenarios against the real gateway.
+    result = run_example("triage_worker_offline", tmp_path)
+    assert result.returncode == 0, result.stderr[-2000:]
+    lines = result.stdout.splitlines()
+    names = [line.split(":")[0] for line in lines]
+    assert names == [
+        "triage_normal_task",
+        "triage_size_estimate",
+        "triage_quota_exhaustion",
+        "triage_unavailable_model",
+    ]
+    assert all(": PASS (" in line for line in lines), result.stdout
+
+
 def test_examples_refuse_any_zerocost_variable(tmp_path):
     result = run_example("openai_agent_loop", tmp_path, {"ZEROCOST_STORAGE_KEY": "x"})
     assert result.returncode != 0
@@ -68,9 +83,11 @@ def test_examples_refuse_any_zerocost_variable(tmp_path):
 
 def test_examples_are_bounded_and_never_execute_arbitrary_code():
     scripts = sorted(p for p in EXAMPLES.glob("*.py") if not p.name.startswith(("_", "h04_")))
-    assert len(scripts) == 6
+    assert len(scripts) == 8  # H05.2 added triage_worker and triage_worker_offline
     for path in scripts:
         text = path.read_text()
+        if "import triage_worker" in text:  # its bounds live in the worker it drives
+            text += (EXAMPLES / "triage_worker.py").read_text()
         assert "MAX_RESULT_BYTES" in text and "MAX_TOKENS" in text, path.name
         assert re.search(r"MAX_(REQUESTS|GRAPH_STEPS)", text), path.name
         assert not re.search(r"\b(eval|exec|subprocess|os\.system)\b", text), path.name
