@@ -36,6 +36,7 @@ from zerocost_gateway.domain.contracts import TokenUsage
 from zerocost_gateway.domain.errors import QuotaConfigurationError
 from zerocost_gateway.main import create_app
 from zerocost_gateway.quotas.repository import QuotaRepository
+from zerocost_gateway.security.credentials import resolve_secret
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests" / "fixtures" / "h05_stage_d_synthetic.yaml"
@@ -172,20 +173,68 @@ def test_show_is_sanitized_and_reports_retention_and_sharing():
     assert "('gemini', 'groq')" in "\n".join(tool.show(config))
 
 
+# Fake keys only: the shapes of real keys, with characters that are not any real key.
+FAKE_STANDARD = "AIza" + "x" * 31 + "Ab12"  # 39 characters
+FAKE_AUTHORIZATION = "AQ." + "Fake_key-" * 5 + "Z" + "Ab12"  # 53 characters, one dot
+
+
 def test_binding_compares_without_revealing():
-    key = "AIza" + "x" * 31 + "Ab12"
-    good = tool.binding(stage_d(), "gemini", {"ZC_GEMINI_KEY": key}, "Ab12")
+    good = tool.binding(stage_d(), "gemini", {"ZC_GEMINI_KEY": FAKE_STANDARD}, "Ab12")
     assert good == {
         "variable": "ZC_GEMINI_KEY",
         "set": True,
+        "key_format": "standard",
         "provider_key_shape": True,
         "matches_console_suffix": True,
+        "note": "format is a heuristic, not proof of provider authentication",
     }
-    assert not tool.binding(stage_d(), "gemini", {"ZC_GEMINI_KEY": key}, "Zz99")[
+    assert not tool.binding(stage_d(), "gemini", {"ZC_GEMINI_KEY": FAKE_STANDARD}, "Zz99")[
         "matches_console_suffix"
     ]
     assert tool.binding(stage_d(), "gemini", {}, "Ab12")["set"] is False
-    assert key not in json.dumps(good)
+    assert FAKE_STANDARD not in json.dumps(good)
+
+
+def test_binding_recognizes_gemini_authorization_keys():
+    # H05.3 G2 on the owner's environment: a 53-character key with exactly one dot was
+    # reported as not having the provider key shape (AIza-only check).
+    assert len(FAKE_AUTHORIZATION) == 53 and FAKE_AUTHORIZATION.count(".") == 1
+    result = tool.binding(stage_d(), "gemini", {"ZC_GEMINI_KEY": FAKE_AUTHORIZATION}, "Ab12")
+    assert result["key_format"] == "authorization"
+    assert result["provider_key_shape"] and result["matches_console_suffix"] and result["set"]
+    text = json.dumps(result)
+    assert FAKE_AUTHORIZATION not in text and FAKE_AUTHORIZATION[3:20] not in text
+    wrong = tool.binding(stage_d(), "gemini", {"ZC_GEMINI_KEY": FAKE_AUTHORIZATION}, "Ab13")
+    assert wrong["provider_key_shape"] and not wrong["matches_console_suffix"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "AQ.short",  # too short to be a key
+        "AQ." + "a" * 30 + "." + "b" * 10,  # a second dot
+        "AQ." + "a" * 20 + " " + "b" * 20,  # whitespace
+        "AQ." + "a" * 20 + "+/=",  # not URL-safe
+        "aq." + "a" * 40,  # wrong case
+        "AIza" + "x" * 34,  # standard key, one character short
+        "AIza" + "x" * 36,  # standard key, one character long
+        "sk-" + "x" * 40,  # another provider's shape
+    ],
+)
+def test_binding_does_not_recognize_other_shapes(key):
+    result = tool.binding(stage_d(), "gemini", {"ZC_GEMINI_KEY": key}, key[-4:])
+    assert result["key_format"] == "unrecognized" and result["provider_key_shape"] is False
+    assert result["matches_console_suffix"] is True  # the suffix check stays independent
+
+
+def test_binding_cli_exit_code(monkeypatch, tmp_path, capsys):
+    registry = tmp_path / "registry.yaml"
+    registry.write_text(FIXTURE.read_text())
+    monkeypatch.setattr(tool.getpass, "getpass", lambda prompt: "Ab12")
+    for key, expected in ((FAKE_AUTHORIZATION, 0), (FAKE_STANDARD, 0), ("AQ.short-Ab12", 1)):
+        monkeypatch.setenv("ZC_GEMINI_KEY", key)
+        assert tool.main(["binding", str(registry), "--provider", "gemini"]) == expected
+        assert key not in capsys.readouterr().out
 
 
 # -- the two-request Gemini canary against the real gateway -------------------------------------
@@ -220,7 +269,7 @@ def recent(path, tmp_path, name):
     return inventory.recent(str(tmp_path / f"{name}.sqlite3"), 50)
 
 
-def gemini_gateway(tmp_path, turns):
+def gemini_gateway(tmp_path, turns, upstream=None):
     settings = synthetic_settings(tmp_path).model_copy(
         update={
             "verification_source": "owner_attested",
@@ -229,7 +278,8 @@ def gemini_gateway(tmp_path, turns):
             "gemini_continuation_max_entries": 256,
         }
     )
-    gate = gw.build(gemini_registry(), settings, ScriptedModel(turns, wire="gemini"), provider=None)
+    upstream = upstream or ScriptedModel(turns, wire="gemini")
+    gate = gw.build(gemini_registry(), settings, upstream, provider=None)
     # As local_server builds it: owner-attested evidence is honoured for loopback requests only.
     gate.app = gw.RecordingASGI(create_app(settings, gate.service, local_development=True))
     return gate
@@ -392,3 +442,95 @@ def test_gemini_activity_does_not_delay_the_groq_migration(tmp_path):
     clock.now = NOW + timedelta(hours=25, minutes=30)
     repo.cleanup(limits_of(base))
     assert rows_by_provider(path) == {}
+
+
+# -- authorization keys at runtime (H05.3 correction; fake keys only) ---------------------------
+class RecordingUpstream(ScriptedModel):
+    """The scripted Gemini model, also recording each outgoing URL and header set."""
+
+    def __init__(self, turns, status=None):
+        super().__init__(turns, wire="gemini")
+        self.sent, self.status = [], status
+
+    async def __call__(self, request):
+        self.sent.append((str(request.url), dict(request.headers)))
+        if self.status:
+            return httpx.Response(self.status, json={"error": {"message": "synthetic refusal"}})
+        return await super().__call__(request)
+
+
+def with_key(gate, key):
+    """The real resolver, reading the fake key from a synthetic environment."""
+    gate.service.resolver = lambda reference: resolve_secret(reference, {"ZC_GEMINI_KEY": key})
+    return gate
+
+
+async def two_turns(gate):
+    replies = []
+    transport = httpx.ASGITransport(app=gate.app)  # loopback client and server
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as http:
+        async with openai.AsyncOpenAI(
+            api_key=gw.GATEWAY_KEY,
+            base_url="http://127.0.0.1:8000/v1",
+            http_client=http,
+            max_retries=0,
+        ) as client:
+            tools = [
+                {
+                    "type": "function",
+                    "function": canary.Toolbox(["lookup_record"]).definitions()[0]["function"],
+                }
+            ]
+            messages = [{"role": "user", "content": "Look up rec-007."}]
+            first = await client.chat.completions.with_raw_response.create(
+                model="agent-gemini", messages=messages, tools=tools, max_tokens=1024
+            )
+            replies.append(first.http_response.text)
+            reply = first.parse()
+            messages.append(reply.choices[0].message.model_dump(exclude_none=True))
+            call = reply.choices[0].message.tool_calls[0]
+            messages.append(
+                {"role": "tool", "tool_call_id": call.id, "content": '{"site":"delta"}'}
+            )
+            second = await client.chat.completions.with_raw_response.create(
+                model="agent-gemini", messages=messages, tools=tools, max_tokens=1024
+            )
+            replies.append(second.http_response.text)
+    return replies
+
+
+@pytest.mark.parametrize("key", [FAKE_AUTHORIZATION, FAKE_STANDARD])
+def test_native_adapter_sends_any_key_format_unchanged_in_x_goog_api_key(key, tmp_path, caplog):
+    upstream = RecordingUpstream(CANARY_TURNS)
+    gate = with_key(gemini_gateway(tmp_path, None, upstream), "  " + key + "\n")
+    replies = asyncio.run(two_turns(gate))
+    assert len(upstream.sent) == 2 and gate.states() == {"COMMITTED": 2}
+    for url, headers in upstream.sent:
+        assert url == (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-3.5-flash-lite:generateContent"
+        )
+        assert headers["x-goog-api-key"] == key  # unchanged: dot kept, only outer whitespace cut
+        assert "authorization" not in {name.lower() for name in headers}
+        assert key not in url and "key=" not in url
+    leaked = "\n".join(replies) + caplog.text
+    assert key not in leaked and key[3:20] not in leaked
+
+
+def test_rejected_authorization_key_is_reported_without_the_key(tmp_path, caplog):
+    upstream = RecordingUpstream(CANARY_TURNS, status=401)
+    gate = with_key(gemini_gateway(tmp_path, None, upstream), FAKE_AUTHORIZATION)
+    with pytest.raises(openai.APIStatusError) as error:
+        asyncio.run(two_turns(gate))
+    assert len(upstream.sent) == 1  # no retry, no fallback
+    text = json.dumps(error.value.body) + caplog.text
+    assert FAKE_AUTHORIZATION not in text and FAKE_AUTHORIZATION[3:20] not in text
+
+
+def test_resolver_accepts_authorization_keys_unchanged():
+    assert (
+        resolve_secret("ZC_GEMINI_KEY", {"ZC_GEMINI_KEY": FAKE_AUTHORIZATION}) == FAKE_AUTHORIZATION
+    )
+    assert resolve_secret("ZC_GEMINI_KEY", {"ZC_GEMINI_KEY": f" {FAKE_AUTHORIZATION}\n"}) == (
+        FAKE_AUTHORIZATION
+    )

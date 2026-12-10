@@ -156,6 +156,7 @@ def test_config_examples_hold_no_secret_or_private_value(name):
         r"sk-[A-Za-z0-9]{8}",
         r"gsk_[A-Za-z0-9]{8}",
         r"AIza[0-9A-Za-z_-]{8}",
+        r"AQ\.[0-9A-Za-z_-]{8}",  # Gemini authorization keys (AI Studio default since 2026-05)
         "/" + "Users/",  # split so the repository privacy scan does not match itself
         r"/home/[a-z]",
         r"@[a-z0-9-]+\.[a-z]{2,}",

@@ -195,7 +195,11 @@ env -i PATH=/usr/bin:/bin ZC_GEMINI_KEY="$ZC_GEMINI_KEY" .venv-local/bin/python 
 
 At the hidden prompt, type the last four characters of the key as AI Studio shows it, for the Default Gemini Project.
 
-**Expected:** `{"matches_console_suffix": true, "provider_key_shape": true, "set": true, "variable": "ZC_GEMINI_KEY"}`. This binds the key in your shell to the one key of the free-tier project, and the registry's credential to that variable. No identifier or key character is printed.
+**Expected:** `{"key_format": "authorization", "matches_console_suffix": true, "note": "format is a heuristic, not proof of provider authentication", "provider_key_shape": true, "set": true, "variable": "ZC_GEMINI_KEY"}` and exit code 0. A key created before 2026-05-28 may show `"key_format": "standard"` instead; both are accepted.
+
+Since 2026-05-28, AI Studio creates authorization keys by default (`AQ.` followed by URL-safe characters). Older standard keys start with `AIza` and have 39 characters. Google documents neither format, so the check is a heuristic and proves nothing about authentication: only a provider request does. The gateway itself checks no key format: it passes the key unchanged in the `x-goog-api-key` header of the native `generateContent` request, never in the URL or an `Authorization` header (tested offline with fake keys of both formats).
+
+This binds the key in your shell to the one key of the free-tier project, and the registry's credential to that variable. No identifier or key character is printed.
 
 **G3. Console re-check (time V) and the Gemini-only registry**
 
@@ -359,12 +363,13 @@ After G6, that is `$REG_GEMINI`, so the H05.2 T3 source becomes `REG_DIR="$REG_G
 
 | Check | Result |
 | --- | --- |
-| `tests/integration/test_h05_3_gemini.py` (11 tests) | PASS |
+| `tests/integration/test_h05_3_gemini.py` (11 tests; 25 after the credential format correction) | PASS |
 | Gemini registry derivation | Gemini-only; capabilities, signature policy and output cap set; every other definition unchanged. Refusals checked: 300 requests, JSON for Gemini, bad times, foreign model, tampered limits or identities |
 | Canary: real gateway, derived registry, real `canary_first.py` with its pause | 2 PASS. The checkpoint at the pause passes with 1 reservation and at the end with 2. The second request carried the thought signature. Only Gemini limits used |
 | Missing signature | 502 `provider_response`, UNKNOWN, request 2 not sent |
 | Groq independence: real repository with a controlled clock, and the exact H05 image on Docker volumes | As in section 1.3 |
 | `show` and `binding` | No identifier, variable value or key character printed |
+| Credential format correction (fake keys only) | `binding` recognizes standard (`AIza`) and authorization (`AQ.`) keys and rejects other shapes; suffix check unchanged. The real `resolve_secret` and native adapter send both formats unchanged in `x-goog-api-key`; the key appears in no reply, error or log, also on a 401 |
 
 ## 5. Blockers and owner decisions
 
@@ -372,4 +377,5 @@ After G6, that is `$REG_GEMINI`, so the H05.2 T3 source becomes `REG_DIR="$REG_G
 2. **The terms rule** (section 1.2): confirm that Gemini stays reachable only by the owner, with synthetic data.
 3. **Authorization** of G0–G6 (registry and start) and, separately, of the G7 canary (2 requests).
 4. **G1 must confirm** on the real registry: no shared scope, R = 86,400 s, and Gemini limits equal to the console.
-5. **Undocumented provider behaviour:** a missing signature fails closed in the gateway, but the provider's own behaviour is unknown. One of the 2 requests could end UNKNOWN.
+5. **Authorization keys:** that the provider accepts the owner's `AQ.` key on `generateContent` is verified only by the first live request. Google does not say whether these keys work on its OpenAI-compatible endpoint; the Gemini target with a signature policy does not use it.
+6. **Undocumented provider behaviour:** a missing signature fails closed in the gateway, but the provider's own behaviour is unknown. One of the 2 requests could end UNKNOWN.

@@ -28,8 +28,10 @@ Everything else is checked unchanged: every other provider's limits, evidence an
 every scope, every target identity (the permanent pin) and every credential identity.
 
 ``binding`` checks, without printing them, that the credential's environment variable is
-set and has the provider's key shape, and that its last four characters equal those the
-owner reads from the provider console (typed at a hidden prompt).
+set and has a recognized key format, and that its last four characters equal those the owner
+reads from the provider console (typed at a hidden prompt). For Gemini it recognizes standard
+API keys (``AIza...``) and authorization keys (``AQ.``..., the AI Studio default since
+2026-05-28). Format recognition is a heuristic, never proof of provider authentication.
 """
 
 import argparse
@@ -38,6 +40,7 @@ import getpass
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -298,19 +301,44 @@ def _check_unchanged(old, new, target, scopes, evidence_id):
 
 
 # -- binding ----------------------------------------------------------------------------------
+# Key FORMAT recognition is a heuristic: it catches a wrong or truncated variable, never proves
+# that the provider accepts the key. Google documents no prefix, length or character set; the
+# patterns below are the observed shapes.
+# - Gemini standard API key (before 2026-05-28): "AIza" + 35 URL-safe characters.
+# - Gemini authorization key (the AI Studio default since 2026-05-28): "AQ." + URL-safe
+#   characters, exactly one dot. No fixed length is assumed.
+KEY_FORMATS = {
+    "gemini": (
+        ("standard", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
+        ("authorization", re.compile(r"AQ\.[0-9A-Za-z_-]{20,}")),
+    ),
+    "groq": (("standard", re.compile(r"gsk_\S+")),),  # unchanged: prefix only
+}
+
+
+def key_format(provider, key):
+    """The recognized format name, or ``unrecognized``. Never returns any key character."""
+    for name, pattern in KEY_FORMATS.get(provider, ()):
+        if pattern.fullmatch(key):
+            return name
+    return "unrecognized"
+
+
 def binding(config, provider, environ, console_suffix):
     target = next(t for t in config["targets"] if t["provider_id"] == provider)
     credential = by_id(config, "credentials", target["credential_id"])
     name = credential["secret_reference"]
     key = environ.get(name, "")
-    shape = {"gemini": key.startswith("AIza") and len(key) == 39, "groq": key.startswith("gsk_")}
+    found = key_format(provider, key) if key else "unrecognized"
     return {
         "variable": name,
         "set": bool(key),
-        "provider_key_shape": bool(shape.get(provider)),
+        "key_format": found,
+        "provider_key_shape": found != "unrecognized",
         "matches_console_suffix": bool(key)
         and len(console_suffix) == 4
         and key[-4:] == console_suffix,
+        "note": "format is a heuristic, not proof of provider authentication",
     }
 
 
@@ -341,7 +369,8 @@ def main(argv=None):
         suffix = getpass.getpass("last 4 characters of the key shown in the console (hidden): ")
         result = binding(config, args.provider, os.environ, suffix.strip())
         print(json.dumps(result, sort_keys=True))
-        return 0 if all(v for k, v in result.items() if k != "variable") else 1
+        checks = ("set", "provider_key_shape", "matches_console_suffix")
+        return 0 if all(result[k] for k in checks) else 1
     try:
         if os.environ.get("PAYMENT_METHOD") != "none":
             raise Stop("set PAYMENT_METHOD=none only after confirming it in the console")
