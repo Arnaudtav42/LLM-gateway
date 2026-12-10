@@ -5,6 +5,14 @@ explicit H05 authorization, from the trusted client container that shares the ga
 network namespace (see docs/hackathon/H05_0_READINESS_REPORT.md, section 9).
 
     python canary_first.py agent-groq      # then, after review, agent-gemini
+    python canary_first.py agent-groq --pause-before-request-2   # H05.1 checkpoint
+
+- H05.1 ``--pause-before-request-2``: after a passing request 1 (which then also needs
+  valid usage), the script waits on standard input, with the conversation kept in memory,
+  while the owner checks request 1's ledger reservation from another terminal. Only the
+  exact line ``CONTINUE`` sends request 2; any other line, end of input or a closed
+  standard input stops without sending it. A failing request 1 never reaches the pause.
+  The client never sees the ledger.
 
 - Exactly two requests at most, one at a time, OpenAI SDK with ``max_retries=0``, no
   streaming. Request 1 offers one fictional tool (``lookup_record``) on a fictional record;
@@ -31,6 +39,8 @@ ALIASES = ("agent-groq", "agent-gemini")
 BASE = "http://127.0.0.1:8000/v1"
 MAX_TOKENS = 1024
 TOOL = "lookup_record"
+PAUSE_FLAG = "--pause-before-request-2"
+CONTINUE = "CONTINUE"
 PROMPT = (
     "You are testing a tool interface with fictional data. Call the lookup_record tool "
     "exactly once for record rec-007, then answer in one short sentence with its site."
@@ -86,11 +96,37 @@ def send(client, alias, number, messages, tools):
     return raw.http_response.status_code, raw.parse(), latency
 
 
-def main(argv=None, client=None):
+def usage_valid(usage):
+    """Provider usage reported through the gateway: three non-negative ints, total > 0."""
+    return (
+        usage is not None
+        and all(type(usage[k]) is int and usage[k] >= 0 for k in usage)
+        and usage["total_tokens"] > 0
+    )
+
+
+def owner_continues(stdin):
+    """H05.1 checkpoint: block until the owner types CONTINUE; anything else stops."""
+    print(
+        "PAUSED after request 1. Check its ledger reservation from another terminal, then "
+        f"type {CONTINUE} and press Enter to send request 2 (anything else stops): ",
+        end="",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        answer = stdin.readline()
+    except (OSError, ValueError):
+        answer = ""
+    return answer.strip() == CONTINUE
+
+
+def main(argv=None, client=None, stdin=None):
     argv = sys.argv[1:] if argv is None else argv
-    alias = argv[0] if len(argv) == 1 else ""
-    if alias not in ALIASES:
-        sys.exit(f"usage: canary_first.py {{{'|'.join(ALIASES)}}}")
+    alias = argv[0] if len(argv) in (1, 2) else ""
+    pause = argv[1:] == [PAUSE_FLAG]
+    if alias not in ALIASES or (len(argv) == 2 and not pause):
+        sys.exit(f"usage: canary_first.py {{{'|'.join(ALIASES)}}} [{PAUSE_FLAG}]")
     if client is None:
         import openai
 
@@ -114,8 +150,14 @@ def main(argv=None, client=None):
             valid = True
         except ToolError as error:
             result = json.dumps({"error": error.code})
+    usage = usage_of(reply)
     ok = status == 200 and choice.finish_reason == "tool_calls" and valid
     ok = ok and reply.model == alias
+    if ok and pause and not usage_valid(usage):
+        verdict = "STOP: missing or invalid usage"
+        ok = False
+    else:
+        verdict = "PASS" if ok else "STOP: unexpected tool-call behaviour"
     emit(
         request=1,
         alias=alias,
@@ -124,11 +166,15 @@ def main(argv=None, client=None):
         finish_reason=choice.finish_reason,
         tool_calls=len(calls),
         tool_call_valid=valid,
-        usage=usage_of(reply),
+        usage=usage,
         latency_ms=latency,
-        result="PASS" if ok else "STOP: unexpected tool-call behaviour",
+        result=verdict,
     )
     if not ok:
+        return 1
+    # The conversation (messages, tools, the validated tool result) stays in this process.
+    if pause and not owner_continues(sys.stdin if stdin is None else stdin):
+        emit(request=2, alias=alias, sent=False, result="STOP: not continued by the owner")
         return 1
 
     messages.append(choice.message.model_dump(exclude_none=True))
