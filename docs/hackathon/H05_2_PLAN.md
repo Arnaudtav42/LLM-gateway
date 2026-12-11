@@ -54,7 +54,18 @@ Every command is owner-operated.
 
 Neither time matters for safety: no Groq request is made before the migration, and the maintenance start uses renewed evidence (R1). **The wall-clock estimate is informational only. The T4 dry run is the decision.**
 
-### 2.2 Commands for tomorrow (owner; one terminal; zsh or bash; stop at the first unexpected result)
+### 2.2 Commands (owner; one terminal; zsh or bash; stop at the first unexpected result)
+
+**State on 2026-12-11 (owner-reported, about 16:58 UTC):**
+
+| Item | Time (UTC) | Effect |
+| --- | --- | --- |
+| Groq rows (H05.1) prunable | since 16:02:18 | The next start prunes them; the Groq limits then accept 400 / 150,000 |
+| Groq evidence | expired 15:17:07 | T3 renews it with the new V |
+| Gemini evidence | expires 17:30:17 | `quota.limit_evidence` counts 2 before, 5 after; Gemini refused until renewed; no effect on Groq |
+| Gemini rows (H05.3) prunable | about 17:34 and 17:35 | Natural retention removes them at the next start after that; never delete them by hand |
+
+**Do not predict these counts by hand:** run `due` (defined in T0) right before T4 and right before T6. It reads the live ledger and prints how many rows a start would keep **now**. The `reservations after:` total of that step must equal it. If `due` prints `WAIT`, a row is less than 3 minutes from its boundary: wait until it has passed, then run `due` again.
 
 **T0. Variables, current registry, functions**
 
@@ -142,6 +153,19 @@ gemini_defs() {
     grep -E '^  limit [0-9a-f]+ gemini |provider=gemini ' | sed -E 's/ enabled=(True|False) alias=/ alias=/'
 }
 gemini_same() { [ "$(gemini_defs "$1")" = "$(gemini_defs "$2")" ] && echo "GEMINI UNCHANGED: $(gemini_defs "$2" | grep -c limit) limits" || echo "STOP: Gemini definitions differ"; }
+# What a gateway start would prune now (ended more than 86,400 s ago) and keep, per target.
+due() {
+  ledger recent --count 50 | python3 -c '
+import collections, datetime as d, json, sys
+now = d.datetime.now(d.timezone.utc); kept = collections.Counter(); edge = False
+for x in json.load(sys.stdin):
+    free = d.datetime.fromisoformat(x["ended"] or x["created"]) + d.timedelta(seconds=86400)
+    s = (free - now).total_seconds(); edge |= -5 < s < 180
+    kept[x["target"]] += s > 0
+    print(x["target"], x["state"], "prunable at", free.isoformat(timespec="seconds"), "now" if s <= 0 else f"in {int(s)} s")
+print("a start now keeps:", sum(kept.values()), "rows", dict(+kept))
+print("WAIT: a row reaches its boundary within 3 min; rerun due afterwards" if edge else "OK: no boundary within 3 min")'
+}
 ```
 
 `models listed: []` is expected: there is no provider key, so no alias is offered. Reservations are counted per quota scope.
@@ -223,12 +247,13 @@ It disables every target but Groq's and keeps every other provider's limits exac
 **T4. Dry run on a copy (decides READY or WAIT; the volume is not written)**
 
 ```sh
+due                                   # must end "OK: no boundary within 3 min"; note "keeps: N"
 gateway_pass "$R1" "$REG_BASE" copy 2>&1 | tee "$RUN_DIR/t4-dry-run.txt"
 ledger recent --hash-ids --count 50 | python3 -c 'import json,sys; print("volume still holds:", len(json.load(sys.stdin)))'
 ```
 
 **READY only if all of these hold:**
-- `reservations after:` lists **no Groq scope**. Before the Gemini rows are 24 h old: `2 ['COMMITTED'] {'<gemini scope>': 2}` (both Gemini rows kept). Later: `0 [] {}` (both aged out by design; they stay in the backups);
+- `reservations after:` lists **no Groq scope**, and its total equals `due`'s `keeps: N`: 2 Gemini rows before about 17:34 UTC, 1 between the two boundaries, `0 [] {}` after about 17:35 UTC (aged out by design; they stay in the backups);
 - no error line;
 - doctor: `evidence.agent-groq` OK until `V + 24 h`, `quota.agent-groq` OK, `quota.reservations` OK;
 - `quota.limit_evidence` ERROR with only disabled-target limits not current: 2 (OpenRouter) while the H05.3 Gemini evidence is valid, 5 once it has expired;
@@ -258,6 +283,7 @@ python3 scripts/ledger_inventory.py inventory --stable "$RUN_DIR/quotas-pre-main
 **T6. Maintenance pass on the volume (the only step that changes the ledger)**
 
 ```sh
+due                                   # again: "OK", and note "keeps: N"
 gateway_pass "$R1" "" live 2>&1 | tee "$RUN_DIR/t6-maintenance.txt"
 ledger recent --hash-ids --count 50 | python3 -c 'import json,sys; print("reservations now:", len(json.load(sys.stdin)))'
 ```
@@ -265,7 +291,7 @@ ledger recent --hash-ids --count 50 | python3 -c 'import json,sys; print("reserv
 **Expected:**
 - `reservations after:` with no Groq scope, as in T4;
 - no error line;
-- `reservations now:` 2 (the Gemini rows), or 0 if they were already older than 24 h, as in T4.
+- `reservations after:` and `reservations now:` equal `due`'s `keeps: N`, which may be lower than in T4 if a Gemini boundary passed in between.
 
 The pass also records R1's renewed evidence. **Stop if:** anything else appears. The backup of T5 is the record of what was pruned.
 
@@ -288,7 +314,26 @@ doctor "$REG_JSON" | grep -E 'Overall|quota.agent-groq|evidence.agent-groq'
 
 **T8. Start for the day with REG_JSON**
 
-Use H05.0 report sections 9.3 and 9.4 (gateway start, then stage 0) with `REG_DIR="$REG_JSON"`. After 9.4 has staged `$CLIENT_DIR` (with `agent_harness`), add the two H05.2 files:
+Groq only: the Gemini key is never read or passed, and stage 0 expects only `agent-groq`.
+
+```sh
+read -rs ZC_GROQ_KEY && export ZC_GROQ_KEY
+docker network create --label org.zerocost.h05=groq zcgw-h05-net   # egress; no port is ever published
+docker run -d --name zcgw-h05-gw --network zcgw-h05-net \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL \
+  --security-opt no-new-privileges --memory 768m --pids-limit 256 --cpus 2 \
+  -v "$VOL":/app/data -v "$REG_JSON":/app/config:ro \
+  -e ZEROCOST_GATEWAY_API_KEY -e ZC_GROQ_KEY \
+  -e ZEROCOST_EXECUTION_MODE=live -e ZEROCOST_LIVE_INFERENCE_ENABLED=true \
+  -e ZEROCOST_PAID_FALLBACK_ENABLED=false -e ZEROCOST_VERIFICATION_SOURCE=owner_attested \
+  -e ZEROCOST_CACHE_ENABLED=false -e ZEROCOST_STORAGE_ENABLED=false \
+  -e ZEROCOST_REGISTRY_FILE=/app/config/registry.yaml -e ZEROCOST_MAX_OUTPUT_TOKENS=1024 \
+  "$IMAGE" python -m zerocost_gateway.local_server
+sleep 5; docker logs zcgw-h05-gw 2>&1 | tail -20   # startup only; must show no error
+docker port zcgw-h05-gw                           # must print nothing
+```
+
+Then stage 0 exactly as in H05.0 report section 9.4 (`CLIENT_IMAGE`, `CLIENT_DIR`, `client()`, the isolation probe), **with `H05_EXPECTED_ALIASES=agent-groq`**. It must end `SUMMARY: PASS` and leave the reservation count unchanged. Then add the two H05.2 files:
 
 ```sh
 cp tests/container_rehearsal/h05_2_client.py examples/agents/triage_worker.py "$CLIENT_DIR/"

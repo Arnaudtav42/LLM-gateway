@@ -1,6 +1,6 @@
 # H05.3 — Gemini Live Canary: Validation Report
 
-**Status:** **Executed and owner-reported** (2026-12-10). **Not yet validated:** the owner's acceptance criterion is the provider console usage confirmation (section 2.5), which is still PENDING. Only the owner marks H05.3 VALIDATED.
+**Status:** **Executed and owner-reported** (2026-12-10). **Canary usage reconciliation: VALIDATED** (owner, 2026-12-11): the provider console's model-specific requests and tokens match the gateway exactly (section 2.5). Billing was not independently verified: the free-tier status rests on the owner's console reading. One console discrepancy is recorded without an assumed cause (section 2.5).
 
 **Scope:**
 - one provider: Gemini, model `gemini-3.5-flash-lite` (the M06 target, identity unchanged), physical alias `agent-gemini`;
@@ -62,9 +62,21 @@ The client ran [`canary_first.py`](../../tests/container_rehearsal/canary_first.
 
 The client's count is not proof of what reached the provider. The dispatch count rests on the 2 new ledger reservations, confirmed by the two checkpoints, and on the provider console (section 2.5).
 
-### 2.5 Provider console confirmation: PENDING
+### 2.5 Provider console confirmation (owner-reported, 2026-12-11)
 
-Expected: exactly 2 requests for `gemini-3.5-flash-lite` on 2026-12-10 in the Default Gemini Project, no charge, billing still not configured. Record the result and the UTC time here, as in H05.1 report section 2.4.
+| Console item (Google AI Studio) | Value | Gateway | Match |
+| --- | --- | --- | --- |
+| Tier | Free | — | — |
+| Requests, model-specific chart (`gemini-3.5-flash-lite`) | 2 | 2 reservations | Yes |
+| Input tokens | 255 | 99 + 156 = 255 prompt tokens | Yes |
+| Output tokens | 34 | 22 + 12 = 34 completion tokens | Yes |
+| Success rate | 100% | 2 × HTTP 200 | Yes |
+
+**Discrepancy (recorded, cause not determined):** the console's global API request counter shows **3** requests, while the model-specific chart shows **2**. The gateway ledger holds exactly 2 Gemini reservations, and no Gemini request is known to have been sent outside it. This report does not assume what the third count represents. If it matters, the owner can compare the counter's breakdown by method or time in AI Studio.
+
+**Not claimed:** independent billing verification. The free-tier and no-billing status is the owner's console reading only.
+
+The screenshots are private and not part of the repository.
 
 ## 3. Findings
 
