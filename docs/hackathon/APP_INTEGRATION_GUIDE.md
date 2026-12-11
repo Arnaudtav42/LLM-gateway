@@ -5,8 +5,8 @@ Practical guide for connecting the owner's hackathon application to the H05 gate
 | Feature | Status |
 | --- | --- |
 | Groq two-turn native tool loop | **LIVE** (H05.1, owner-reported) |
-| LangGraph multi-turn tool loop (3 turns), LangChain explicit tool loop, strict `json_schema` output without tool history | **LIVE** (H05.2 stages A–C, owner-reported, 2026-12-11) |
-| The reference worker | **NOT VERIFIED** live until H05.2 stage D passes ([plan](H05_2_PLAN.md) section 4.1); offline verified against the real gateway with synthetic providers |
+| LangGraph multi-turn tool loop (3 turns), LangChain explicit tool loop, strict `json_schema` output without tool history, the reference worker | **LIVE VALIDATED** (H05.2 stages A–D, owner, 2026-12-11; [report](H05_2_VALIDATION_REPORT.md)) |
+| The hackathon application itself | **NOT integration-tested**; connection steps in [H06](H06_FREEZE.md) section 3 |
 
 ## 1. Topology: where the application must run
 

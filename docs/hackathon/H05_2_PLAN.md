@@ -1,6 +1,6 @@
 # H05.2 — Hackathon Quota Migration, Evidence Renewal and Reduced Live Plan
 
-**Status:** PREPARED offline (2026-12-10). **Run by the owner on 2026-12-11:** T0–T8, stage 0 and stages A–C PASS; stage D stopped before dispatch on a client-preparation error and awaits a stage-D-only resumption (section 4.1). Execution record: section 7.
+**Status:** PREPARED offline (2026-12-10). **COMPLETE** (owner, 2026-12-11): T0–T8, stage 0 and stages A–D PASS, all four stages live validated. Stage D first stopped before dispatch on a client-preparation error, then passed when resumed alone (section 4.1). Report: [H05_2_VALIDATION_REPORT.md](H05_2_VALIDATION_REPORT.md).
 
 **Owner decisions recorded:**
 - H05.1 Groq is VALIDATED (owner, 2026-12-10; [report](H05_1_VALIDATION_REPORT.md)).
@@ -505,7 +505,7 @@ The readiness checklist of the first version of this plan is superseded by the [
 | Stage A: LangGraph multi-turn native tool calling | PASS: 3 requests, 1,109 tokens, checkpoint PASS |
 | Stage B: LangChain explicit tool loop | PASS: 2 requests, 583 tokens, checkpoint PASS |
 | Stage C: strict structured output | PASS: 1 request, 466 tokens, strict JSON schema validated, checkpoint PASS |
-| Stage D: reference worker | STOP before dispatch: `ModuleNotFoundError` (`triage_worker` missing from the client folder); 0 requests, 0 reservations. Resumption prepared (section 4.1), not yet authorized |
-| Total | 6 successful requests, 2,158 tokens; 2 of the 8 requests remain, for stage D only |
+| Stage D: reference worker | First attempt: STOP before dispatch, `ModuleNotFoundError` (`triage_worker` missing from the client folder), 0 requests, 0 reservations. Resumed alone: PASS, 2 requests, 613 tokens, worker status `final`, checkpoint PASS, no diagnostics |
+| Total | 8 successful requests, 2,771 tokens; expected local Groq budget left: 392 requests, 147,229 tokens |
 
-**Now LIVE (owner-reported):** LangGraph (`StateGraph`, `ToolNode`, `bind_tools`) multi-turn native tool calling, a LangChain explicit tool loop, and strict `json_schema` output without tool history, all on Groq `openai/gpt-oss-20b`. **The reference worker stays NOT VERIFIED live** until stage D passes.
+**LIVE VALIDATED (owner, 2026-12-11):** LangGraph (`StateGraph`, `ToolNode`, `bind_tools`) multi-turn native tool calling, a LangChain explicit tool loop, strict `json_schema` output without tool history, and the reference worker, all on Groq `openai/gpt-oss-20b`.

@@ -1,9 +1,9 @@
 # H06 — Hackathon Technical Freeze
 
-**Status:** freeze prepared (2026-12-11). H06 is not a development milestone: no new feature, refactoring or benchmark. A blocker found during the hackathon is fixed only in a new, separately authorized commit.
+**Status:** **FINAL technical freeze** (2026-12-11), after H05.2 completed with all four stages live validated. H06 is not a development milestone: no new feature, refactoring or benchmark. A blocker found during the hackathon is fixed only in a new, separately authorized commit.
 
 **Reference:**
-- Branch `hackathon-readiness` on `origin`. The reference commit is the commit that adds this file: `git log -1 --format=%H -- docs/hackathon/H06_FREEZE.md`.
+- Branch `hackathon-readiness` on `origin`. The final reference commit is the last commit that changed this file: `git log -1 --format=%H -- docs/hackathon/H06_FREEZE.md`.
 - **Runtime code is unchanged since H04.1** (`a12294b`): `src/`, `Dockerfile`, `pyproject.toml`, `uv.lock` and `compose.yaml` have no later change. Every later commit is tests, scripts or documentation. An image built from the reference commit therefore runs the same gateway code as the owner's validated image (`sha256:3e7cb492…`); its digest differs because builds are not byte-reproducible.
 - `main` and the `v0.1.0` release are untouched. This branch is not a release.
 
@@ -13,15 +13,16 @@
 | --- | --- | --- |
 | Groq `openai/gpt-oss-20b` (alias `agent-groq`): text, native tool calling, two-turn tool loop | **LIVE** (owner-reported) | [H05.1](H05_1_VALIDATION_REPORT.md) |
 | Gemini `gemini-3.5-flash-lite` (alias `agent-gemini`): two-turn native tool continuation with thought signatures | **LIVE** (owner-reported; usage reconciled with the console) | [H05.3](H05_3_VALIDATION_REPORT.md) |
-| Groq: LangGraph multi-turn tool calling (3 turns), LangChain explicit tool loop, strict `json_schema` output without tool history | **LIVE** (owner-reported, H05.2 stages A–C) | [H05.2 plan](H05_2_PLAN.md) section 7 |
-| The reference worker (`examples/agents/triage_worker.py`) | Offline verified; **live after H05.2 stage D passes** (pending) | [H05.2 plan](H05_2_PLAN.md) section 4.1 |
+| Groq: LangGraph multi-turn tool calling (3 turns), LangChain explicit tool loop, strict `json_schema` output without tool history, the reference worker (`examples/agents/triage_worker.py`) | **LIVE VALIDATED** (owner, 2026-12-11; H05.2 stages A–D, 8 requests) | [H05.2 report](H05_2_VALIDATION_REPORT.md) |
 | Fail-closed quotas, no paid fallback, bounded reservations, owner-attested evidence | Offline and live | H04, H05 reports |
 
 **Known limitations:**
 - **Per-request size:** with `max_tokens` 1024, a request body (all messages plus tool definitions) above about 5.5 KB is refused locally, because of the 8,000 tokens per minute limit ([integration guide](APP_INTEGRATION_GUIDE.md) section 3).
 - **Daily budget (owner gateway, after H05.2):** 400 requests and 150,000 tokens per rolling 24 h on Groq. Gemini: 240 requests and 500,000 tokens, owner use only.
 - **Evidence lasts 24 h.** Afterwards every request to that provider is refused, and nothing is sent, until the owner renews it ([H05.2 plan](H05_2_PLAN.md) section 3).
-- **No streaming, no `parallel_tool_calls`, no `tool_choice`, no multiple tool calls per turn.** Strict JSON on Groq only after stage C passes, never after tool history.
+- **No streaming, no `parallel_tool_calls`, no `tool_choice`, no multiple tool calls per turn.** Strict JSON on Groq only without tools or tool history.
+- **Provider-side usage is reconciled for H05.3 (Gemini) only.** The Groq console has not been compared with the H05.2 requests. Billing was never independently verified; the free-tier status rests on the owner's console readings.
+- **Darwin Forensics has not been integration-tested** with the gateway. Only the connection path (section 3) was rehearsed, offline, and the reference worker stands in for the application's loop.
 - **Latency:** up to 7 s for a first turn. Use a client timeout of at least 30 s.
 - **Ambiguous failures stay charged** (502, 503, timeouts: UNKNOWN). No automatic retry or fallback.
 - **The gateway is reachable only from a container in its own network namespace** (section 3). A host process or a published port cannot reach it.
@@ -87,15 +88,36 @@ The application's code is not in this repository and has not been reviewed. Thes
 
 **Topology.** Run the LLM-calling part as a batch or CLI container in the gateway's network namespace. It reads inputs from `/input` and writes results to `/output`. Serve any interface separately, from those files.
 
+**Connecting to the running owner gateway** (`zcgw-h05-gw`, REG_JSON, Groq only). Nothing here restarts it, publishes a port or changes its network.
+
 ```sh
-read -rs GATEWAY_API_KEY && export GATEWAY_API_KEY          # the gateway key; never a provider key
+# 1. The gateway is up and publishes no port
+docker ps --filter name=zcgw-h05-gw --format '{{.Names}} {{.Status}}'   # one line, "Up ..."
+docker port zcgw-h05-gw                                                 # must print nothing
+# 2. The gateway key, typed at a hidden prompt (the value the gateway was started with; never a provider key)
+read -rs GATEWAY_API_KEY && export GATEWAY_API_KEY
+export OPENAI_API_KEY="$GATEWAY_API_KEY"        # for applications that read the OpenAI SDK variables
+# 3. Connection check, no inference: must print ['agent-groq']
+docker run --rm --network container:zcgw-h05-gw --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -e GATEWAY_API_KEY zcgw-h04-client:rehearsal python -c "import json,os,urllib.request; r=urllib.request.Request('http://127.0.0.1:8000/v1/models', headers={'Authorization': 'Bearer ' + os.environ['GATEWAY_API_KEY']}); print([m['id'] for m in json.load(urllib.request.urlopen(r, timeout=10))['data']])"
+# 4. The application, in the gateway's namespace
+APP_INPUT="$HOME/darwin-input"; APP_OUTPUT="$HOME/darwin-output"; mkdir -p "$APP_OUTPUT"
 docker run --rm --network container:zcgw-h05-gw --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
   --cap-drop ALL --security-opt no-new-privileges --memory 1g --pids-limit 256 \
-  -e GATEWAY_API_KEY -v "$APP_INPUT":/input:ro -v "$APP_OUTPUT":/output \
+  -e OPENAI_API_KEY -e OPENAI_BASE_URL=http://127.0.0.1:8000/v1 -e GATEWAY_MODEL=agent-groq \
+  -v "$APP_INPUT":/input:ro -v "$APP_OUTPUT":/output \
   <darwin-forensics-image> <analysis-command>
 ```
 
-The application container never receives a provider key, a `ZEROCOST_*` variable, the ledger volume or the registry folder.
+- **Rehearsed offline** (2026-12-11, synthetic gateway on `--network none`, fake keys): steps 1 and 3 work, and the OpenAI SDK configured only by `OPENAI_API_KEY` and `OPENAI_BASE_URL` lists `['agent-groq']` through `--network container:`. No port was published. No inference was run.
+- **`GATEWAY_MODEL`** is only a suggested variable name for the application to read; the gateway does not use it. Without the OpenAI SDK variables, pass `GATEWAY_API_KEY` and set the base URL in the application's own configuration.
+- **Step 3 uses the existing client image** `zcgw-h04-client:rehearsal` (owner machine). Any image with Python works.
+
+**Isolation rules (do not change):**
+- The application container never receives a provider key, a `ZEROCOST_*` variable, the ledger volume or the registry folder.
+- **Never** add `-p` or `--publish` to either container, change the gateway's network, or run the application with `--network host`.
+- A container in the gateway's namespace cannot publish a port. A web interface runs as a separate container or process that reads `/output` and has no route to the gateway.
+- **`--read-only`:** if the application needs writable space, give it a tmpfs or the `/output` mount. Do not remove `--read-only`, `--cap-drop ALL` or `no-new-privileges`.
 
 **Client settings (OpenAI-compatible):**
 
@@ -122,7 +144,11 @@ The application container never receives a provider key, a `ZEROCOST_*` variable
 
 **Gemini:** `agent-gemini` is **not** available to Darwin Forensics, teammates, judges or any user other than the owner. A demonstration that others operate runs on Groq, or shows recorded results.
 
-**Reference code:** [`examples/agents/triage_worker.py`](../../examples/agents/triage_worker.py) shows the loop, bounds and error handling to copy. It is verified live only after H05.2 stage D passes. When you package it, copy it from `examples/agents/`: it is not in `tests/container_rehearsal/`.
+**Reference code:** [`examples/agents/triage_worker.py`](../../examples/agents/triage_worker.py) shows the loop, bounds and error handling to copy. It is live validated (H05.2 stage D: 2 requests, worker status `final`). When you package it, copy it from `examples/agents/`: it is not in `tests/container_rehearsal/`.
+
+**Budget:** after H05.2, the owner gateway has about 392 requests and 147,229 tokens left in the rolling 24 h window. The live count is shown by `docker exec zcgw-h05-gw python -m zerocost_gateway.cli quotas status`.
+
+**Evidence:** the running gateway's Groq evidence expires 24 h after the H05.2 T2 verification time, in the owner's private log. Renewal needs a restart: plan it at a quiet moment ([H05.2 plan](H05_2_PLAN.md) section 3).
 
 ## 4. Startup, shutdown and recovery
 
