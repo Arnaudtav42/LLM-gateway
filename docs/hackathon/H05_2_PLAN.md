@@ -1,6 +1,6 @@
 # H05.2 — Hackathon Quota Migration, Evidence Renewal and Reduced Live Plan
 
-**Status:** PREPARED offline (2026-12-10). Nothing in this plan has been run against owner data.
+**Status:** PREPARED offline (2026-12-10). **Run by the owner on 2026-12-11:** T0–T8, stage 0 and stages A–C PASS; stage D stopped before dispatch on a client-preparation error and awaits a stage-D-only resumption (section 4.1). Execution record: section 7.
 
 **Owner decisions recorded:**
 - H05.1 Groq is VALIDATED (owner, 2026-12-10; [report](H05_1_VALIDATION_REPORT.md)).
@@ -337,6 +337,8 @@ Then stage 0 exactly as in H05.0 report section 9.4 (`CLIENT_IMAGE`, `CLIENT_DIR
 
 ```sh
 cp tests/container_rehearsal/h05_2_client.py examples/agents/triage_worker.py "$CLIENT_DIR/"
+docker run --rm --network none --read-only --cap-drop ALL -v "$CLIENT_DIR":/opt/rehearsal:ro "$CLIENT_IMAGE" \
+  python -c "import sys; sys.path.insert(0, '/opt/rehearsal'); import h05_2_client, triage_worker; print('client imports OK')"
 docker exec zcgw-h05-gw python -m zerocost_gateway.cli quotas status | python3 -c '
 import json,sys; d=json.load(sys.stdin)
 for m in d["models"]: print(m["target_id"], [(l["metric"], l["capacity"], l["remaining"]) for l in m["limits"]])'
@@ -428,6 +430,51 @@ A ledger snapshot taken while the gateway writes may be refused (`source changed
 - the checkpoint passes on the real ledger across consecutive stages, and stops on a count, usage, state or client mismatch;
 - the files import and run in the client image (`--network none`): langgraph 1.2.25, langchain-openai 1.8.5, openai 3.61.0.
 
+**`triage_worker.py` lives in `examples/agents/`, not in `tests/container_rehearsal/`.** A copy of `tests/container_rehearsal/*.py` alone misses it, and stage D then stops with `ModuleNotFoundError` before any request. The import check above must print `client imports OK` before any stage runs.
+
+### 4.1 Stage D resumption (2026-12-11; needs owner authorization)
+
+**What happened:** the client folder was prepared with `cp tests/container_rehearsal/*.py`, which does not include `examples/agents/triage_worker.py`. Stage D imports it as `triage_worker` before its first request. The run stopped with `ModuleNotFoundError`, `requests_dispatched: 0` and no reservation (owner-reported).
+
+**Reproduced offline** (client image, `--network none`, synthetic key):
+- with the owner's preparation: the same `ModuleNotFoundError`, `requests_dispatched: 0`;
+- with `triage_worker.py` added (the only difference): the import passes and the worker reaches its first request. Without a network that request cannot connect, as expected;
+- the offline stage D tests against the real gateway with a synthetic provider pass (`tests/integration/test_h05_2_client.py`, 18 selected).
+
+**Budget:** stages A–C used 6 of 8 requests. Stage D keeps its own budget of 2, enforced by the client before dispatch, so the total stays at most 8. Stages A–C are not repeated.
+
+**Commands** (same terminal as T8 and the stages; the gateway keeps running and is **not** restarted):
+
+```sh
+# 1. Fix the client folder and check the imports (no network, nothing sent)
+cp examples/agents/triage_worker.py "$CLIENT_DIR/"
+docker run --rm --network none --read-only --cap-drop ALL -v "$CLIENT_DIR":/opt/rehearsal:ro "$CLIENT_IMAGE" \
+  python -c "import sys; sys.path.insert(0, '/opt/rehearsal'); import h05_2_client, triage_worker; print('client imports OK')"
+# 2. Keep the record of the stopped attempt; stage() would overwrite these files
+for f in D.jsonl D-before.json D-after.json; do [ -f "$RUN_DIR/$f" ] && mv "$RUN_DIR/$f" "$RUN_DIR/attempt1-$f"; done
+# 3. Preconditions: evidence still valid, budget left, no UNKNOWN or held slot
+docker exec zcgw-h05-gw python -m zerocost_gateway.cli quotas status | python3 -c '
+import json,sys; d=json.load(sys.stdin)
+for m in d["models"]: print(m["target_id"], [(l["metric"], l["capacity"], l["remaining"]) for l in m["limits"]])'
+ledger recent --count 50 | python3 -c 'import json,sys; r=json.load(sys.stdin); print(len(r), sorted({x["state"] for x in r}), "slots held:", sum(x["holding_concurrency_slot"] for x in r))'
+# 4. Only after owner authorization: stage D (at most 2 requests), then its checkpoint
+stage D
+```
+
+**Before step 4:**
+- `client imports OK`;
+- `agent-groq` listed, with REQUESTS 400 and TOKENS 150000 capacities;
+- only COMMITTED rows and 0 slots held;
+- the Groq evidence (T3's V + 24 h) has not expired. Otherwise renew it first (section 3); this needs a restart, and therefore a separate decision.
+
+**If the terminal was closed:** set `IMAGE`, `VOL`, `RUN_DIR`, `CLIENT_IMAGE`, `CLIENT_DIR` and `H05_GATEWAY_KEY` to the same values, then paste `ledger()` (T0), `client()` (H05.0 report section 9.4) and `stage()` (section 4).
+
+**Pass:**
+- `stage_result` PASS with 2 requests, 1 tool call, final answer, pinned to `agent-groq`;
+- `CHECKPOINT: PASS (2 new reservation(s))`.
+
+**Stop conditions:** as in section 4. No retry of stage D after a dispatched failure.
+
 ## 5. Timeline (UTC)
 
 | When | Action |
@@ -448,3 +495,17 @@ The readiness checklist of the first version of this plan is superseded by the [
 - **Every H05.2 registry keeps Gemini disabled,** with its definitions exactly as in the H05.3 registry. `derive` refuses other changes, and `gemini_same` (T3) checks the result.
 - **Gemini is not used during H05.2.** Using it later needs a Gemini registry derived from the registry then in use, with renewed evidence, and a restart. One gateway runs one provider: both together is not prepared.
 - **Use rule:** Gemini free tier only for the owner's private development with synthetic data, never reachable by other users.
+
+## 7. Execution record (owner-reported, 2026-12-11)
+
+| Step | Result |
+| --- | --- |
+| T0–T8 | PASS. Local Groq limits migrated to 400 requests and 150,000 tokens per rolling 24 h, under the same identities; Gemini definitions unchanged |
+| Stage 0 | 12/12 PASS |
+| Stage A: LangGraph multi-turn native tool calling | PASS: 3 requests, 1,109 tokens, checkpoint PASS |
+| Stage B: LangChain explicit tool loop | PASS: 2 requests, 583 tokens, checkpoint PASS |
+| Stage C: strict structured output | PASS: 1 request, 466 tokens, strict JSON schema validated, checkpoint PASS |
+| Stage D: reference worker | STOP before dispatch: `ModuleNotFoundError` (`triage_worker` missing from the client folder); 0 requests, 0 reservations. Resumption prepared (section 4.1), not yet authorized |
+| Total | 6 successful requests, 2,158 tokens; 2 of the 8 requests remain, for stage D only |
+
+**Now LIVE (owner-reported):** LangGraph (`StateGraph`, `ToolNode`, `bind_tools`) multi-turn native tool calling, a LangChain explicit tool loop, and strict `json_schema` output without tool history, all on Groq `openai/gpt-oss-20b`. **The reference worker stays NOT VERIFIED live** until stage D passes.

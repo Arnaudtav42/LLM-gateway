@@ -13,7 +13,8 @@
 | --- | --- | --- |
 | Groq `openai/gpt-oss-20b` (alias `agent-groq`): text, native tool calling, two-turn tool loop | **LIVE** (owner-reported) | [H05.1](H05_1_VALIDATION_REPORT.md) |
 | Gemini `gemini-3.5-flash-lite` (alias `agent-gemini`): two-turn native tool continuation with thought signatures | **LIVE** (owner-reported; usage reconciled with the console) | [H05.3](H05_3_VALIDATION_REPORT.md) |
-| Longer loops, LangChain, LangGraph, strict JSON output, the reference worker | Offline verified against the real gateway; **live only after H05.2 stages A–D pass** | [H05.2 plan](H05_2_PLAN.md) section 4 |
+| Groq: LangGraph multi-turn tool calling (3 turns), LangChain explicit tool loop, strict `json_schema` output without tool history | **LIVE** (owner-reported, H05.2 stages A–C) | [H05.2 plan](H05_2_PLAN.md) section 7 |
+| The reference worker (`examples/agents/triage_worker.py`) | Offline verified; **live after H05.2 stage D passes** (pending) | [H05.2 plan](H05_2_PLAN.md) section 4.1 |
 | Fail-closed quotas, no paid fallback, bounded reservations, owner-attested evidence | Offline and live | H04, H05 reports |
 
 **Known limitations:**
@@ -121,7 +122,7 @@ The application container never receives a provider key, a `ZEROCOST_*` variable
 
 **Gemini:** `agent-gemini` is **not** available to Darwin Forensics, teammates, judges or any user other than the owner. A demonstration that others operate runs on Groq, or shows recorded results.
 
-**Reference code:** [`examples/agents/triage_worker.py`](../../examples/agents/triage_worker.py) shows the loop, bounds and error handling to copy. It is verified live only after H05.2 stage D passes.
+**Reference code:** [`examples/agents/triage_worker.py`](../../examples/agents/triage_worker.py) shows the loop, bounds and error handling to copy. It is verified live only after H05.2 stage D passes. When you package it, copy it from `examples/agents/`: it is not in `tests/container_rehearsal/`.
 
 ## 4. Startup, shutdown and recovery
 
